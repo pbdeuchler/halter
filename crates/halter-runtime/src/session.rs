@@ -14,7 +14,7 @@ use halter_protocol::{
     AgentId, AssembledPrompt, AssistantMessage, AssistantPart, BlockId, ContextPlan, Delivery,
     HookSessionStartSource, HookWarning, Message, MessageId, ModelId, ObservedState, PendingEvent,
     PendingToolCall, PromptSegment, ProviderCompactionRejected, ProviderError, ProviderRequest,
-    ReplayMeta, ResolvedModel, ResourceSnapshot, SessionBlueprint, SessionEvent,
+    Refusal, ReplayMeta, ResolvedModel, ResourceSnapshot, SessionBlueprint, SessionEvent,
     SessionEventPayload, SessionId, SessionState, StopReason, StreamEvent, SubagentEventForwarding,
     SubagentRecord, SubagentState, SubagentStatus, SystemMessage, ToolCall, ToolError,
     ToolExecutionOutcome, ToolResult, ToolResultMessage, Turn, TurnId, Usage,
@@ -972,6 +972,7 @@ impl SessionExecutor {
                         .unwrap_or(false);
                     let cancelled = task_cancel_status.is_cancelled()
                         || provider_error.is_some_and(ProviderError::is_cancelled);
+                    let refusal = error.downcast_ref::<Refusal>().cloned();
                     turn_outcome.record(if cancelled { "cancelled" } else { "failed" });
                     error!(
                         session_id = %session.session_id,
@@ -987,6 +988,7 @@ impl SessionExecutor {
                             error: format!("{error:#}"),
                             cancelled,
                             retryable,
+                            refusal,
                         })];
                     if let Err(commit_error) = session
                         .commit_turn_failure(failure_events, Some(live.as_ref()))
@@ -1102,6 +1104,7 @@ impl SessionExecutor {
                     error: "execution interrupted after cancellation deadline".to_owned(),
                     cancelled: true,
                     retryable: false,
+                    refusal: None,
                 });
                 // A conflict means another writer moved the head; reload and
                 // retry, but a bounded number of times so a store that keeps
@@ -1809,14 +1812,23 @@ impl SessionExecutor {
                 "selected models for provider iteration"
             );
 
+            // A refused reply is logged but never enters the transcript: the
+            // provider asks for its partial output to be discarded, and the
+            // next request must not replay it.
+            let refusal = match &materialized.message.stop_reason {
+                Some(StopReason::Refusal(refusal)) => Some(refusal.clone()),
+                _ => None,
+            };
             let assistant_message = Message::Assistant(materialized.message.clone());
-            let record_only = interrupted && materialized.message.parts.is_empty();
+            let record_only =
+                refusal.is_some() || (interrupted && materialized.message.parts.is_empty());
             if !record_only {
                 state.append(assistant_message.clone());
             }
 
-            // Track response ID for previous_response_id chaining.
-            if interrupted {
+            // Track response ID for previous_response_id chaining. A refused
+            // response must not be chained from either.
+            if interrupted || refusal.is_some() {
                 state.last_response_id = None;
                 state.messages_seen_by_provider = 0;
             } else if let Some(ref resp_id) = materialized.response_id {
@@ -1838,7 +1850,7 @@ impl SessionExecutor {
             };
             self.push_event(&mut events, payload);
 
-            if interrupted {
+            if interrupted || refusal.is_some() {
                 self.flush_turn_progress(
                     &stored.blueprint,
                     snapshot.clone(),
@@ -1848,7 +1860,12 @@ impl SessionExecutor {
                     live,
                 )
                 .await?;
-                return Err(ProviderError::cancelled().into());
+                // The turn task turns a `Refusal` error into
+                // `TurnFailed { refusal: Some(..) }`.
+                return Err(match refusal {
+                    Some(refusal) => refusal.into(),
+                    None => ProviderError::cancelled().into(),
+                });
             }
 
             let tool_calls = assistant_tool_calls(&materialized.message);
@@ -3471,7 +3488,9 @@ async fn materialize_assistant_message_with_cancel(
     debug!(provider = %model.provider, model = %model.model, "materializing provider stream");
     let mut message_id = MessageId::new();
     let mut usage = Usage::default();
-    let mut stop_reason = StopReason::EndTurn;
+    // `None` until the provider sends `MessageEnd`: a stream that stops
+    // without one was cut off, whatever it carried.
+    let mut stop_reason: Option<StopReason> = None;
     let mut parts = Vec::new();
     let mut text_buffer = String::new();
     let mut delta_events = Vec::new();
@@ -3589,7 +3608,7 @@ async fn materialize_assistant_message_with_cancel(
                 response_id: resp_id,
                 ..
             }) => {
-                stop_reason = ended_reason;
+                stop_reason = Some(ended_reason);
                 if resp_id.is_some() {
                     captured_response_id = resp_id;
                 }
@@ -3623,20 +3642,23 @@ async fn materialize_assistant_message_with_cancel(
         // text that was actually received; it needs no synthetic tool results.
         parts.retain(|part| matches!(part, AssistantPart::Text { .. }));
         tool_call_blocks.clear();
-        stop_reason = StopReason::Interrupted;
+        stop_reason = Some(StopReason::Interrupted);
         captured_response_id = None;
     }
-    // Unterminated tool call blocks are recoverable: the upstream stream
-    // ended without a `ToolCallEnd` (a misbehaving provider, a truncated
-    // response, or an [DONE] frame that arrived before the codec closed
-    // every output item). Treat each pending block as if a `ToolCallEnd`
-    // had been received and push it as a synthetic `ToolCall` part using
-    // the arguments we did accumulate. If those arguments fail to parse
-    // (e.g. truncated mid-JSON), the tool path answers the call with an
-    // error the model can act on rather than dropping the entire turn.
-    // Previously this branch bailed with "unterminated tool call block",
-    // which terminated the whole session even though a single bad
-    // streaming event need not be fatal.
+    // A refused message is incomplete output: none of its tool calls may run,
+    // finished or not. Text and thinking stay for the record only; the turn
+    // loop keeps the message out of the transcript.
+    if matches!(stop_reason, Some(StopReason::Refusal(_))) {
+        parts.retain(|part| !matches!(part, AssistantPart::ToolCall(_)));
+    }
+    // A block still open when the stream ends is complete only if the
+    // provider said the response finished (`EndTurn`/`ToolUse`): a codec can
+    // close the response before every output item. After any other end
+    // (`MaxTokens`, `Error`, `Refusal`, or no `MessageEnd` at all) its
+    // arguments are a truncated prefix and running them would execute a
+    // command the model never finished, so it is dropped. Auto-closed
+    // arguments that fail to parse are answered with a tool error.
+    let complete = matches!(stop_reason, Some(StopReason::EndTurn | StopReason::ToolUse));
     for (block_id, pending) in std::mem::take(&mut tool_call_blocks) {
         warn!(
             provider = %model.provider,
@@ -3644,14 +3666,19 @@ async fn materialize_assistant_message_with_cancel(
             tool_call_id = %pending.tool_call_id,
             block_id = %block_id,
             tool_name = %pending.name,
-            "stream ended without ToolCallEnd; auto-closing tool call block"
+            stop_reason = ?stop_reason,
+            auto_closed = complete,
+            "stream ended without ToolCallEnd"
         );
-        parts.push(AssistantPart::ToolCall(ToolCall {
-            arguments: parse_tool_call_arguments(model, &pending),
-            id: pending.tool_call_id,
-            name: pending.name,
-        }));
+        if complete {
+            parts.push(AssistantPart::ToolCall(ToolCall {
+                arguments: parse_tool_call_arguments(model, &pending),
+                id: pending.tool_call_id,
+                name: pending.name,
+            }));
+        }
     }
+    let stop_reason = stop_reason.unwrap_or(StopReason::EndTurn);
     debug!(
         provider = %model.provider,
         model = %model.model,
@@ -3815,6 +3842,7 @@ fn close_interrupted_turn(state: &mut SessionState) -> Vec<SessionEventPayload> 
         error: "turn interrupted before it completed".to_owned(),
         cancelled: true,
         retryable: false,
+        refusal: None,
     });
     payloads
 }
@@ -5344,6 +5372,201 @@ mod tests {
             session.shutdown(None).await.unwrap();
         }
 
+        struct RefusingProvider {
+            requests: Mutex<Vec<ProviderRequest>>,
+        }
+
+        #[async_trait]
+        impl Provider for RefusingProvider {
+            fn capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities::default()
+            }
+
+            async fn stream(
+                &self,
+                request: ProviderRequest,
+                _cancel: CancellationToken,
+            ) -> anyhow::Result<BoxStream<'static, Result<StreamEvent, ProviderError>>>
+            {
+                let first = {
+                    let mut requests = self.requests.lock().unwrap();
+                    requests.push(request);
+                    requests.len() == 1
+                };
+                if !first {
+                    return Ok(text_stream(vec!["finished"]));
+                }
+                // Refused mid-tool-call: one call finished, one still open.
+                let done = BlockId::new();
+                let open = BlockId::new();
+                Ok(stream::iter(vec![
+                    Ok(StreamEvent::MessageStart {
+                        id: MessageId::new(),
+                    }),
+                    Ok(StreamEvent::TextDelta {
+                        id: BlockId::new(),
+                        delta: "partial answer".to_owned(),
+                    }),
+                    Ok(StreamEvent::ToolCallStart {
+                        id: done.clone(),
+                        tool_call_id: ToolCallId::new(),
+                        name: "managed_wait".into(),
+                    }),
+                    Ok(StreamEvent::ToolArgsDelta {
+                        id: done.clone(),
+                        delta: "{}".to_owned(),
+                    }),
+                    Ok(StreamEvent::ToolCallEnd { id: done }),
+                    Ok(StreamEvent::ToolCallStart {
+                        id: open.clone(),
+                        tool_call_id: ToolCallId::new(),
+                        name: "managed_wait".into(),
+                    }),
+                    Ok(StreamEvent::ToolArgsDelta {
+                        id: open,
+                        delta: "{}".to_owned(),
+                    }),
+                    Ok(StreamEvent::MessageEnd {
+                        id: MessageId::new(),
+                        stop_reason: StopReason::Refusal(Refusal {
+                            category: Some("cyber".to_owned()),
+                            explanation: Some("flagged by the cyber classifier".to_owned()),
+                        }),
+                        response_id: Some("resp_refused".to_owned()),
+                    }),
+                ])
+                .boxed())
+            }
+        }
+
+        /// A refusal mid-tool-call runs nothing, fails the turn with the
+        /// refusal's details, keeps the refused reply out of the transcript,
+        /// and leaves a transcript the next request can replay. Kills dropping
+        /// `refusal` from `record_only` (the next request replays the reply),
+        /// from the early return (the finished call runs), or from the
+        /// response-chain reset (the next request chains `resp_refused`).
+        #[tokio::test]
+        async fn refusal_mid_tool_call_executes_nothing_and_fails_the_turn() {
+            let root = tempfile::tempdir().unwrap();
+            let provider = Arc::new(RefusingProvider {
+                requests: Mutex::new(Vec::new()),
+            });
+            let started = Arc::new(Notify::new());
+            let services = configured_services(provider.clone(), root.path());
+            services.tools.register(Arc::new(GatedTool {
+                started: started.clone(),
+                release: Arc::new(Notify::new()),
+            }));
+            let runtime = SessionRuntime::new(services.clone());
+            let (session, mut events) = runtime
+                .create_session(SessionInit {
+                    working_dir: root.path().to_path_buf(),
+                    ..SessionInit::default()
+                })
+                .await
+                .unwrap();
+
+            session.submit(Message::user("initial task")).await.unwrap();
+            let refused = idle(&session, &mut events).await;
+
+            let expected = Refusal {
+                category: Some("cyber".to_owned()),
+                explanation: Some("flagged by the cyber classifier".to_owned()),
+            };
+            let failure = refused
+                .iter()
+                .find_map(|event| match &event.payload {
+                    SessionEventPayload::TurnFailed {
+                        error,
+                        cancelled,
+                        retryable,
+                        refusal,
+                        ..
+                    } => Some((error.clone(), *cancelled, *retryable, refusal.clone())),
+                    _ => None,
+                })
+                .expect("the refused turn fails");
+            assert_eq!(
+                failure,
+                (
+                    "provider refused the request (category: cyber): flagged by the cyber classifier"
+                        .to_owned(),
+                    false,
+                    false,
+                    Some(expected.clone()),
+                )
+            );
+            assert!(!refused.iter().any(|event| matches!(
+                event.payload,
+                SessionEventPayload::ToolExecutionStarted { .. }
+                    | SessionEventPayload::TurnCompleted { .. }
+            )));
+            assert!(!refused.iter().any(|event| matches!(
+                &event.payload,
+                SessionEventPayload::MessageItem {
+                    message: Message::Assistant(_) | Message::Tool(_)
+                }
+            )));
+            let recorded = refused
+                .iter()
+                .find_map(|event| match &event.payload {
+                    SessionEventPayload::MessageRecorded {
+                        message: Message::Assistant(message),
+                    } => Some(message),
+                    _ => None,
+                })
+                .expect("the refused reply is recorded");
+            assert_eq!(
+                recorded.stop_reason,
+                Some(StopReason::Refusal(expected.clone()))
+            );
+            assert_eq!(
+                recorded.parts,
+                [AssistantPart::Text {
+                    text: "partial answer".to_owned()
+                }]
+            );
+
+            let stored = services
+                .sessions
+                .load_session(session.id())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.state.last_response_id, None);
+            assert_eq!(stored.state.messages_seen_by_provider, 0);
+            assert!(stored.state.pending_tool_calls.is_empty());
+            assert!(stored.state.open_turn.is_none());
+
+            session.submit(Message::user("continue")).await.unwrap();
+            let resumed = idle(&session, &mut events).await;
+            assert!(
+                resumed.iter().any(|event| matches!(
+                    event.payload,
+                    SessionEventPayload::TurnCompleted { .. }
+                ))
+            );
+            let requests = provider.requests.lock().unwrap().clone();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[1].previous_response_id, None);
+            assert!(
+                requests[1]
+                    .messages
+                    .iter()
+                    .all(|message| matches!(message, Message::User(_) | Message::System(_))),
+                "the refused reply must not be replayed: {:?}",
+                requests[1].messages
+            );
+            drop(requests);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), started.notified())
+                    .await
+                    .is_err(),
+                "no tool call from the refused reply ran"
+            );
+            session.shutdown(None).await.unwrap();
+        }
+
         struct CleanWipe;
 
         #[async_trait]
@@ -6201,6 +6424,125 @@ mod tests {
             tool_calls[0].arguments,
             serde_json::Value::String(r#"{"path":"x.txt","content":"hel"#.to_owned())
         );
+    }
+
+    /// Which tool calls survive each way a stream can end. A block left open
+    /// is auto-closed only when the provider said the response finished; a
+    /// refusal discards even finished calls. Kills widening `complete` to
+    /// any stop reason (the truncated rows gain a call), narrowing it (the
+    /// finished rows lose theirs), and dropping the refusal `retain` (the
+    /// refusal row keeps its finished call).
+    #[tokio::test]
+    async fn materialize_keeps_tool_calls_only_from_finished_responses() {
+        let model = resolved_test_model("default", "fake", "halter/fake");
+        let refusal = Refusal {
+            category: Some("cyber".to_owned()),
+            explanation: None,
+        };
+        // (case, provider stop reason, ids of the tool calls that survive)
+        let cases: [(&str, Option<StopReason>, &[&str]); 7] = [
+            ("end turn", Some(StopReason::EndTurn), &["done", "open"]),
+            ("tool use", Some(StopReason::ToolUse), &["done", "open"]),
+            ("max tokens", Some(StopReason::MaxTokens), &["done"]),
+            ("error", Some(StopReason::Error), &["done"]),
+            ("paused", Some(StopReason::Interrupted), &["done"]),
+            ("no message end", None, &["done"]),
+            ("refusal", Some(StopReason::Refusal(refusal.clone())), &[]),
+        ];
+        for (case, stop_reason, survivors) in cases {
+            let done = BlockId::new();
+            let open = BlockId::new();
+            let mut events = vec![
+                Ok(StreamEvent::MessageStart {
+                    id: halter_protocol::MessageId::new(),
+                }),
+                Ok(StreamEvent::ToolCallStart {
+                    id: done.clone(),
+                    tool_call_id: ToolCallId::from("done"),
+                    name: ToolName::from("bash"),
+                }),
+                Ok(StreamEvent::ToolArgsDelta {
+                    id: done.clone(),
+                    delta: r#"{"command":"ls"}"#.to_owned(),
+                }),
+                Ok(StreamEvent::ToolCallEnd { id: done }),
+                Ok(StreamEvent::ToolCallStart {
+                    id: open.clone(),
+                    tool_call_id: ToolCallId::from("open"),
+                    name: ToolName::from("bash"),
+                }),
+                // A prefix that happens to be valid JSON: truncation, not a
+                // parse failure, is what must keep it from running.
+                Ok(StreamEvent::ToolArgsDelta {
+                    id: open,
+                    delta: r#"{"command":"rm -rf build"}"#.to_owned(),
+                }),
+            ];
+            events.extend(stop_reason.clone().map(|stop_reason| {
+                Ok(StreamEvent::MessageEnd {
+                    id: halter_protocol::MessageId::new(),
+                    stop_reason,
+                    response_id: None,
+                })
+            }));
+            let stream: BoxStream<'static, Result<StreamEvent, ProviderError>> =
+                stream::iter(events).boxed();
+
+            let materialized = super::materialize_assistant_message(stream, &model)
+                .await
+                .unwrap_or_else(|error| panic!("{case}: {error:#}"));
+            let ids: Vec<&str> = materialized
+                .message
+                .parts
+                .iter()
+                .filter_map(|part| match part {
+                    AssistantPart::ToolCall(call) => Some(call.id.0.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ids, survivors, "{case}");
+            assert_eq!(
+                materialized.message.stop_reason,
+                Some(stop_reason.unwrap_or(StopReason::EndTurn)),
+                "{case}"
+            );
+        }
+    }
+
+    /// A refusal keeps its partial text and thinking for the record; only the
+    /// tool calls go.
+    #[tokio::test]
+    async fn materialize_keeps_refused_text_for_the_record() {
+        let model = resolved_test_model("default", "fake", "halter/fake");
+        let refusal = StopReason::Refusal(Refusal {
+            category: None,
+            explanation: Some("declined".to_owned()),
+        });
+        let text = BlockId::new();
+        let stream: BoxStream<'static, Result<StreamEvent, ProviderError>> = stream::iter(vec![
+            Ok(StreamEvent::TextDelta {
+                id: text.clone(),
+                delta: "Sure, here".to_owned(),
+            }),
+            Ok(StreamEvent::TextEnd { id: text }),
+            Ok(StreamEvent::MessageEnd {
+                id: halter_protocol::MessageId::new(),
+                stop_reason: refusal.clone(),
+                response_id: Some("resp_refused".to_owned()),
+            }),
+        ])
+        .boxed();
+
+        let materialized = super::materialize_assistant_message(stream, &model)
+            .await
+            .expect("a refusal materializes; the turn loop decides what it means");
+        assert_eq!(
+            materialized.message.parts,
+            vec![AssistantPart::Text {
+                text: "Sure, here".to_owned()
+            }]
+        );
+        assert_eq!(materialized.message.stop_reason, Some(refusal));
     }
 
     /// Provider metadata is a passthrough: it reaches the consumer event

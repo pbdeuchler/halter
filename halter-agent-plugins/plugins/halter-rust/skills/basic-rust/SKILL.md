@@ -379,7 +379,7 @@ Build UIs and automation around canonical events:
 - `HookStarted`, `HookCompleted`: hook audit trail.
 - `ContextCompacted`: compaction happened.
 - `TurnCompleted`: final usage for a turn.
-- `TurnFailed`: provider, runtime, or cancellation failure. Check `cancelled` and `retryable`.
+- `TurnFailed`: provider, runtime, or cancellation failure. Check `cancelled` and `retryable`; `refusal` is set when the provider refused (its tool calls never ran).
 - `Lagged`: forwarded events were capped or event delivery fell behind.
 
 The CLI's `run --streaming-json` emits canonical `SessionEvent` JSON. Its default JSON-result mode returns the latest assistant `MessageItem` when `TurnCompleted` arrives.

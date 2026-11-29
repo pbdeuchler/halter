@@ -151,6 +151,8 @@ Streams a model turn as canonical halter chunks.
 
 If supported, compacts session history for context management.
 
+Adapters report a safety or classifier block as `MessageEnd` with `StopReason::Refusal(Refusal { category, explanation })`, never as text or as a provider error: Anthropic's `stop_reason: "refusal"` with its `stop_details`; OpenAI Responses refusal parts, `content_filter` incompletes and policy-coded errors (in `response.failed`, an in-stream `error`, or the HTTP body); OpenRouter's moderation 403 and upstream reasons such as Gemini `SAFETY`. A refusal is never retried. A custom adapter should do the same so the runtime can end the turn without running the reply's tool calls.
+
 This is the transport primitive behind the runtime's `ProviderDefault`
 strategy (`context.compaction = "provider_default"`). The strategy decides which
 messages a rewrite may replace from `ProviderCapabilities::compaction_strategy`

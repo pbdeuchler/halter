@@ -196,6 +196,7 @@ fn session_event_payload_variants_have_stable_kind() {
             error: "e".into(),
             cancelled: false,
             retryable: false,
+            refusal: None,
         },
         SessionEventPayload::Lagged { dropped_events: 1 },
         SessionEventPayload::SessionShutdownComplete,

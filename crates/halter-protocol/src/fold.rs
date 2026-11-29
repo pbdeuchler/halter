@@ -729,6 +729,7 @@ mod tests {
                 error: "boom".to_owned(),
                 cancelled: false,
                 retryable: false,
+                refusal: None,
             },
             SessionEventPayload::DeltaItem {
                 delta: crate::DeltaItem {

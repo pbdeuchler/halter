@@ -14,11 +14,13 @@ use tracing::{debug, error, info};
 
 use crate::Provider;
 use crate::openai_codec::{self, ResponsesInstructionMode, ResponsesRequestOptions};
+use crate::openai_error::api_error_refusal;
 use crate::openai_rate_limit_policy::estimate_openai_request_cost;
 use crate::resilience::ResiliencePolicy;
 use crate::responses_transport::{
     ResponsesEndpointMode, ResponsesFrame, ResponsesRateLimitStrategy, ResponsesTransport,
-    ResponsesTransportRequest, provider_error_from_openai, provider_error_from_transport,
+    ResponsesTransportRequest, TransportError, provider_error_from_openai,
+    provider_error_from_transport,
 };
 use crate::secret::SecretString;
 
@@ -202,6 +204,9 @@ impl ResponsesProvider {
             tokens_per_minute: request.model.tokens_per_minute,
         };
         let track_response_id = self.config.request.store != Some(false);
+        let mut decoder = openai_codec::ResponsesStreamDecoder::new(&request, track_response_id);
+        // A policy block can arrive as an HTTP error or an in-stream error
+        // frame; either way it ends the message as a refusal, not a failure.
         let response_stream = match self
             .transport
             .responses_stream(request_body, request_meta, cancel)
@@ -209,11 +214,21 @@ impl ResponsesProvider {
         {
             Ok(stream) => stream,
             Err(error) => {
-                return Ok(stream::iter([Err(provider_error_from_transport(error))]).boxed());
+                let refusal = match &error {
+                    TransportError::Fatal { source } | TransportError::Retryable { source, .. } => {
+                        api_error_refusal(source)
+                    }
+                    TransportError::Cancelled => None,
+                };
+                return Ok(match refusal {
+                    Some(refusal) => {
+                        stream::iter(decoder.refuse(refusal).into_iter().map(Ok)).boxed()
+                    }
+                    None => stream::iter([Err(provider_error_from_transport(error))]).boxed(),
+                });
             }
         };
         let provider_label = self.config.label;
-        let mut decoder = openai_codec::ResponsesStreamDecoder::new(&request, track_response_id);
         Ok(response_stream
             .flat_map(move |item| {
                 let events = match item {
@@ -236,7 +251,10 @@ impl ResponsesProvider {
                             ))]
                         }
                     },
-                    Err(error) => vec![Err(provider_error_from_openai(error))],
+                    Err(error) => match api_error_refusal(&error) {
+                        Some(refusal) => decoder.refuse(refusal).into_iter().map(Ok).collect(),
+                        None => vec![Err(provider_error_from_openai(error))],
+                    },
                 };
                 stream::iter(events)
             })
@@ -408,8 +426,8 @@ mod tests {
 
     use futures::StreamExt;
     use halter_protocol::{
-        AssembledPrompt, ModelId, ModelRole, ProviderKind, ProviderName, ResolvedModel, SessionId,
-        TurnId,
+        AssembledPrompt, ModelId, ModelRole, ProviderKind, ProviderName, Refusal, ResolvedModel,
+        SessionId, StopReason, TurnId,
     };
     use serde_json::json;
     use tokio::io::AsyncWriteExt;
@@ -778,12 +796,16 @@ mod tests {
         }
     }
 
-    /// Test fixture: HTTP/SSE server that returns an in-stream rate-limit
-    /// error on every connection. Models the worst-case where every retry
-    /// attempt fails with a retryable error so we can verify the budget caps
-    /// the loop. Accepts up to 16 connections so a misconfigured (unbounded)
-    /// retry would eventually trip an assertion rather than hang the test.
-    async fn spawn_always_failing_stream_server(attempts: Arc<tokio::sync::Mutex<u32>>) -> String {
+    /// Test fixture: HTTP server that answers every connection with the same
+    /// `status` and body, counting requests. Accepts up to 16 connections so
+    /// a misconfigured (unbounded) retry would eventually trip an assertion
+    /// rather than hang the test.
+    async fn spawn_fixed_response_server(
+        attempts: Arc<tokio::sync::Mutex<u32>>,
+        status: &'static str,
+        content_type: &'static str,
+        body: String,
+    ) -> String {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind listener");
@@ -798,19 +820,8 @@ mod tests {
                     return;
                 }
                 *attempts.lock().await += 1;
-                let error = json!({
-                    "type": "error",
-                    "error": {
-                        "type": "tokens",
-                        "code": "rate_limit_exceeded",
-                        "message": "Rate limit reached. Please try again in 0.01s.",
-                        "param": null
-                    },
-                    "sequence_number": 0
-                });
-                let body = format!("data: {error}\n\ndata: [DONE]\n\n");
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
@@ -819,5 +830,182 @@ mod tests {
         });
 
         format!("http://{address}")
+    }
+
+    /// Test fixture: an in-stream rate-limit error on every connection, the
+    /// worst case for the retry budget.
+    async fn spawn_always_failing_stream_server(attempts: Arc<tokio::sync::Mutex<u32>>) -> String {
+        let error = json!({
+            "type": "error",
+            "error": {
+                "type": "tokens",
+                "code": "rate_limit_exceeded",
+                "message": "Rate limit reached. Please try again in 0.01s.",
+                "param": null
+            },
+            "sequence_number": 0
+        });
+        spawn_fixed_response_server(
+            attempts,
+            "200 OK",
+            "text/event-stream",
+            format!("data: {error}\n\ndata: [DONE]\n\n"),
+        )
+        .await
+    }
+
+    fn resilient_responses_provider(base_url: String) -> ResilientProvider<ResponsesProvider> {
+        let policy = ResiliencePolicy {
+            request_retry: RetryPolicy {
+                max_attempts: 3,
+                base_backoff: Duration::from_millis(1),
+                max_backoff: Duration::from_millis(5),
+                deadline: Duration::from_secs(60),
+                jitter_pct: 0,
+            },
+            ..ResiliencePolicy::default()
+        };
+        ResilientProvider::new(
+            "responses-refusal",
+            ResponsesProvider::try_new(
+                sample_config("responses-refusal", policy),
+                "test-key",
+                base_url,
+                &[],
+                None,
+            )
+            .expect("responses provider"),
+            policy,
+        )
+    }
+
+    /// A policy block reported as an error (HTTP body, in-stream `error`
+    /// frame, or `response.failed`) ends the message as a refusal on the
+    /// first attempt: it is neither retried nor surfaced as a failure. An
+    /// ordinary request error still is one.
+    #[tokio::test]
+    async fn responses_provider_reports_policy_errors_as_refusals() {
+        let failed = json!({
+            "type": "response.failed",
+            "sequence_number": 1,
+            "response": {
+                "id": "resp_1", "created_at": 0, "model": "gpt-5", "object": "response",
+                "output": [], "status": "failed",
+                "error": {"code": "bio_policy", "message": "Flagged by the bio policy."}
+            }
+        });
+        let stream_error = json!({
+            "type": "error",
+            "error": {"code": "content_policy_violation", "message": "Blocked."},
+            "sequence_number": 0
+        });
+        let cases = [
+            (
+                "HTTP content policy violation",
+                "400 Bad Request",
+                "application/json",
+                json!({"error": {
+                    "type": "invalid_request_error",
+                    "code": "content_policy_violation",
+                    "message": "Your request was rejected by the safety system."
+                }})
+                .to_string(),
+                Ok(Refusal {
+                    category: Some("content_policy_violation".to_owned()),
+                    explanation: Some(
+                        "Your request was rejected by the safety system.".to_owned(),
+                    ),
+                }),
+            ),
+            (
+                "OpenRouter moderation",
+                "403 Forbidden",
+                "application/json",
+                json!({"error": {
+                    "code": 403,
+                    "message": "openai/gpt-5 requires moderation on OpenAI. Your input was flagged for \"violence\".",
+                    "metadata": {
+                        "reasons": ["violence"],
+                        "flagged_input": "...",
+                        "provider_name": "OpenAI",
+                        "model_slug": "openai/gpt-5"
+                    }
+                }})
+                .to_string(),
+                Ok(Refusal {
+                    category: Some("moderation".to_owned()),
+                    explanation: Some(
+                        "openai/gpt-5 requires moderation on OpenAI. Your input was flagged for \"violence\". (OpenAI)".to_owned(),
+                    ),
+                }),
+            ),
+            (
+                "in-stream policy error",
+                "200 OK",
+                "text/event-stream",
+                format!("data: {stream_error}\n\ndata: [DONE]\n\n"),
+                Ok(Refusal {
+                    category: Some("content_policy_violation".to_owned()),
+                    explanation: Some("Blocked.".to_owned()),
+                }),
+            ),
+            (
+                "response.failed with a policy code",
+                "200 OK",
+                "text/event-stream",
+                format!("data: {failed}\n\ndata: [DONE]\n\n"),
+                Ok(Refusal {
+                    category: Some("bio_policy".to_owned()),
+                    explanation: Some("Flagged by the bio policy.".to_owned()),
+                }),
+            ),
+            (
+                "ordinary request error",
+                "400 Bad Request",
+                "application/json",
+                json!({"error": {
+                    "type": "invalid_request_error",
+                    "code": "invalid_value",
+                    "message": "max_output_tokens is too large"
+                }})
+                .to_string(),
+                Err("max_output_tokens is too large"),
+            ),
+        ];
+
+        for (name, status, content_type, body, expected) in cases {
+            let attempts = Arc::new(tokio::sync::Mutex::new(0u32));
+            let base_url =
+                spawn_fixed_response_server(attempts.clone(), status, content_type, body).await;
+            let events = resilient_responses_provider(base_url)
+                .stream(sample_responses_request(), CancellationToken::new())
+                .await
+                .expect(name)
+                .collect::<Vec<_>>()
+                .await;
+
+            match expected {
+                Ok(refusal) => {
+                    let ends = events
+                        .iter()
+                        .map(|event| event.as_ref().expect(name))
+                        .filter_map(|event| match event {
+                            StreamEvent::MessageEnd { stop_reason, .. } => Some(stop_reason),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(ends, [&StopReason::Refusal(refusal)], "{name}");
+                }
+                Err(fragment) => {
+                    let error = events
+                        .iter()
+                        .find_map(|event| event.as_ref().err())
+                        .unwrap_or_else(|| panic!("{name}: expected an error, got {events:?}"));
+                    assert_eq!(error.kind, ProviderErrorKind::Fatal, "{name}");
+                    assert!(error.message.contains(fragment), "{name}: {error:?}");
+                }
+            }
+            assert_eq!(*attempts.lock().await, 1, "{name}: never retried");
+        }
     }
 }

@@ -8,6 +8,57 @@ once a `1.0.0` line is cut.
 
 ## [Unreleased]
 
+Provider safety and classifier refusals become a first-class outcome instead
+of an ordinary reply, an error string, or a silent end of turn. The new
+`StopReason::Refusal` variant (which also makes `StopReason` no longer
+`Copy`) and the new `TurnFailed::refusal` field make this a minor release on
+the pre-1.0 line: `0.12.0` when cut.
+
+### Added
+
+- `StopReason::Refusal(Refusal)` and `halter_protocol::Refusal { category,
+  explanation }`, both optional strings. On the wire the variant is
+  `{"refusal":{"category":..,"explanation":..}}`; the unit variants keep
+  their bare-string form. `Refusal` implements `Display` and
+  `std::error::Error`.
+- `TurnFailed { refusal: Option<Refusal> }`, omitted from JSON when absent,
+  so older logs decode unchanged.
+- `FakeProvider::refusing(refusal)` ends every reply as that refusal.
+
+### Changed
+
+- Every provider reports a policy block as `MessageEnd` with
+  `StopReason::Refusal`:
+  - Anthropic: `stop_reason: "refusal"`, with `stop_details.category` and
+    `stop_details.explanation` from `message_delta` or the response.
+  - OpenAI Responses: refusal content parts and `response.refusal.*` events
+    (no longer streamed as assistant text), `incomplete_details.reason`
+    `content_filter`, and `*_policy` / `*policy_violation` error codes in
+    `response.failed`, in-stream `error` frames and HTTP error bodies. These
+    errors are no longer surfaced as provider failures or retried.
+  - OpenRouter: the moderation 403 (`error.metadata.reasons`) becomes a
+    refusal with category `moderation`; upstream reasons such as Gemini
+    `SAFETY`, `PROHIBITED_CONTENT`, `BLOCKLIST`, `SPII` and `RECITATION` map
+    to a refusal carrying that reason as the category.
+- A refused reply ends the turn with `TurnFailed { refusal: Some(..),
+  retryable: false, cancelled: false }`. Its tool calls never run, and it is
+  logged as `MessageRecorded` (with the refusal as its `stop_reason`), not as
+  a transcript `MessageItem`, so the next turn's request carries no refused
+  turn and starts a fresh provider response chain.
+- A model-judge panelist that refuses is dropped; a refused synthesis falls
+  back to the default member. A refused prompt hook or compaction checkpoint
+  fails with the refusal rather than parsing its text. Refused replies never
+  count as usable token-ledger reports.
+
+### Fixed
+
+- A tool call left open by a stream that did not finish normally is now
+  dropped instead of auto-closed and executed. Only a `MessageEnd` of
+  `EndTurn` or `ToolUse` auto-closes an open call; `MaxTokens`, `Error`,
+  `Interrupted`, `Refusal` and a stream with no `MessageEnd` drop it, with a
+  warning. A call truncated by `max_tokens` whose arguments happened to parse
+  used to run.
+
 ## [0.11.0] - 2026-11-22
 
 The shell tool drops the embedded brush interpreter for a fresh detected

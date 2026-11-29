@@ -160,19 +160,19 @@ impl TokenLedger {
 }
 
 /// Context size a message reports, when that report is usable as an anchor.
-/// Interrupted and errored turns report partial or zero usage, which would
-/// peg the ledger far below the real context.
+/// Interrupted, errored and refused turns report partial or zero usage, which
+/// would peg the ledger far below the real context.
 fn authoritative_context_tokens(message: &Message) -> Option<u64> {
     let Message::Assistant(assistant) = message else {
         return None;
     };
-    usable_report(assistant.stop_reason, assistant.usage.as_ref())
+    usable_report(assistant.stop_reason.as_ref(), assistant.usage.as_ref())
 }
 
-fn usable_report(stop_reason: Option<StopReason>, usage: Option<&Usage>) -> Option<u64> {
+fn usable_report(stop_reason: Option<&StopReason>, usage: Option<&Usage>) -> Option<u64> {
     if matches!(
         stop_reason,
-        Some(StopReason::Interrupted | StopReason::Error)
+        Some(StopReason::Interrupted | StopReason::Error | StopReason::Refusal(_))
     ) {
         return None;
     }
@@ -339,6 +339,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::Refusal;
     use crate::{
         AssistantMessage, CacheScope, MessageId, PromptSegmentId, PromptSegmentKind, SessionState,
         ToolCapabilities, ToolConcurrency, ToolResult, Usage, UserMessage, Volatility,
@@ -430,6 +431,14 @@ mod tests {
             Case {
                 name: "error",
                 message: assistant("boom", Some(StopReason::Error), reported(50_000, 10)),
+            },
+            Case {
+                name: "refusal",
+                message: assistant(
+                    "",
+                    Some(StopReason::Refusal(Refusal::default())),
+                    reported(50_000, 10),
+                ),
             },
             Case {
                 name: "zero usage",
@@ -777,6 +786,7 @@ mod kani_proofs {
     //! glue into the model, which CBMC cannot bound. `record` is glue over
     //! `usable_report`, `anchor`, and `add_inferred`, which are proved here.
     use super::*;
+    use crate::Refusal;
 
     fn any_ledger() -> TokenLedger {
         TokenLedger {
@@ -795,6 +805,7 @@ mod kani_proofs {
             2 => Some(StopReason::ToolUse),
             3 => Some(StopReason::Interrupted),
             4 => Some(StopReason::MaxTokens),
+            5 => Some(StopReason::Refusal(Refusal::default())),
             _ => Some(StopReason::Error),
         }
     }
@@ -817,18 +828,18 @@ mod kani_proofs {
         assert!(ledger.projected_tokens(smaller) <= ledger.projected_tokens(larger));
     }
 
-    /// Interrupted or errored turns, and empty reports, never anchor.
+    /// Interrupted, errored or refused turns, and empty reports, never anchor.
     /// Every other reported context size does.
     #[kani::proof]
     fn only_complete_nonzero_reports_are_usable() {
         let stop_reason = any_stop_reason();
         let usage = any_usage();
         let has_usage: bool = kani::any();
-        let report = usable_report(stop_reason, has_usage.then_some(&usage));
+        let report = usable_report(stop_reason.as_ref(), has_usage.then_some(&usage));
 
         let partial = matches!(
             stop_reason,
-            Some(StopReason::Interrupted | StopReason::Error)
+            Some(StopReason::Interrupted | StopReason::Error | StopReason::Refusal(_))
         );
         let expected =
             (!partial && has_usage && usage.input_tokens > 0).then(|| usage.context_tokens());

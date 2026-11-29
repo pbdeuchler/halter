@@ -20,9 +20,9 @@ use futures::stream::{BoxStream, StreamExt};
 use halter_protocol::{
     AssistantMessage, AssistantPart, BlockId, Message, MessageId, ModelId, PanelIsolation,
     ProviderCapabilities, ProviderCompactionRequest, ProviderCompactionResponse, ProviderError,
-    ProviderRequest, ReplayMeta, ResolvedModel, StopReason, StreamEvent, ToolCall,
-    ToolCapabilities, ToolConcurrency, ToolName, ToolResult, ToolResultMessage, ToolSpec, Usage,
-    UserMessage,
+    ProviderErrorKind, ProviderRequest, ReplayMeta, ResolvedModel, StopReason, StreamEvent,
+    ToolCall, ToolCapabilities, ToolConcurrency, ToolName, ToolResult, ToolResultMessage, ToolSpec,
+    Usage, UserMessage,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -454,6 +454,17 @@ async fn collect_message(
             }
             StreamEvent::UsageUpdate { usage: updated } => usage = updated,
             StreamEvent::Error { error } => return Err(error),
+            // A refused panelist is dropped and a refused synthesis falls
+            // back to the default member; refused text is never a candidate.
+            StreamEvent::MessageEnd {
+                stop_reason: StopReason::Refusal(refusal),
+                ..
+            } => {
+                return Err(ProviderError::with_kind(
+                    refusal.to_string(),
+                    ProviderErrorKind::Fatal,
+                ));
+            }
             _ => {}
         }
     }
@@ -1137,6 +1148,43 @@ mod tests {
         };
 
         assert!(error.is_cancelled());
+    }
+
+    /// A refused reply is never a panel candidate or a synthesis: collecting
+    /// it fails fatally with the refusal's description. Also covers
+    /// [`FakeProvider::refusing`], which drives the stream.
+    #[tokio::test]
+    async fn collect_message_rejects_refused_replies() {
+        let refusal = halter_protocol::Refusal {
+            category: Some("cyber".to_owned()),
+            explanation: None,
+        };
+        let cases = [
+            ("ordinary reply", crate::FakeProvider::default(), Ok(())),
+            (
+                "refused reply",
+                crate::FakeProvider::default().refusing(refusal),
+                Err("provider refused the request (category: cyber)"),
+            ),
+        ];
+        for (name, provider, expected) in cases {
+            let events = provider
+                .stream(sample_request(), CancellationToken::new())
+                .await
+                .expect(name);
+            match (
+                collect_message(events, &CancellationToken::new()).await,
+                expected,
+            ) {
+                (Ok(message), Ok(())) => assert!(message.text.starts_with("fake>"), "{name}"),
+                (Err(error), Err(message)) => {
+                    assert_eq!(error.kind, ProviderErrorKind::Fatal, "{name}");
+                    assert_eq!(error.message, message, "{name}");
+                }
+                (Ok(_), Err(_)) => panic!("{name}: expected a refusal error"),
+                (Err(error), Ok(())) => panic!("{name}: unexpected {error:?}"),
+            }
+        }
     }
 
     #[tokio::test]

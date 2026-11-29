@@ -893,6 +893,10 @@ async fn run_prompt(
         }) => result.context("hook timed out")??,
     };
     let MaterializedAssistantMessage { message, .. } = materialized;
+    // A refused reply is not a verdict, even when its partial text parses.
+    if let Some(halter_protocol::StopReason::Refusal(refusal)) = message.stop_reason {
+        return Err(refusal.into());
+    }
     let text = render_assistant_text(&message);
     Ok(HandlerExecution::completed(parse_json_hook_output(&text)?))
 }

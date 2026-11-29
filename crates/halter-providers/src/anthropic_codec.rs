@@ -6,8 +6,8 @@ use base64::Engine;
 use halter_protocol::{
     ApiKind, AssistantPart, BlockId, Message, MessageId, PromptSegment, ProviderCompactionRejected,
     ProviderCompactionRequest, ProviderCompactionResponse, ProviderKind, ProviderRequest,
-    ReasoningEffort, StopReason, StreamEvent, ToolCallId, ToolName, ToolResult, ToolResultMessage,
-    ToolSpec, Usage, UserPart,
+    ReasoningEffort, Refusal, StopReason, StreamEvent, ToolCallId, ToolName, ToolResult,
+    ToolResultMessage, ToolSpec, Usage, UserPart,
 };
 use serde_json::{Map, Value, json};
 
@@ -734,6 +734,7 @@ fn decode_stop_reason(response: &Value) -> StopReason {
             .get("stop_reason")
             .and_then(Value::as_str)
             .unwrap_or("end_turn"),
+        response.get("stop_details"),
     )
 }
 
@@ -1026,7 +1027,12 @@ impl AnthropicStreamDecoder {
 
     fn decode_message_delta(&mut self, event: &Value) -> Vec<StreamEvent> {
         if let Some(stop_reason) = event.pointer("/delta/stop_reason").and_then(Value::as_str) {
-            self.stop_reason = decode_stop_reason_value(stop_reason);
+            // Docs place `stop_details` on `message_delta` "alongside
+            // stop_reason"; accept it at the event level too.
+            let stop_details = event
+                .pointer("/delta/stop_details")
+                .or_else(|| event.get("stop_details"));
+            self.stop_reason = decode_stop_reason_value(stop_reason, stop_details);
         }
         if let Some(usage) = event.get("usage") {
             // Delta usage is cumulative, and may finalize input/cache counts
@@ -1061,7 +1067,7 @@ impl AnthropicStreamDecoder {
     fn decode_message_stop(&mut self) -> Vec<StreamEvent> {
         vec![StreamEvent::MessageEnd {
             id: self.message_id.clone().unwrap_or_default(),
-            stop_reason: self.stop_reason,
+            stop_reason: self.stop_reason.clone(),
             response_id: None,
         }]
     }
@@ -1075,12 +1081,25 @@ fn event_index(event: &Value) -> anyhow::Result<usize> {
         .ok_or_else(|| anyhow::anyhow!("failed to decode anthropic stream event: missing index"))
 }
 
-fn decode_stop_reason_value(value: &str) -> StopReason {
+/// `stop_details` (`{type: "refusal", category, explanation}`, either field
+/// nullable) only accompanies `"refusal"`; categories pass through verbatim.
+fn decode_stop_reason_value(value: &str, stop_details: Option<&Value>) -> StopReason {
     match value {
         "tool_use" => StopReason::ToolUse,
         "max_tokens" => StopReason::MaxTokens,
         "pause_turn" => StopReason::Interrupted,
-        "refusal" => StopReason::Error,
+        "refusal" => {
+            let detail = |name: &str| {
+                stop_details
+                    .and_then(|details| details.get(name))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            };
+            StopReason::Refusal(Refusal {
+                category: detail("category"),
+                explanation: detail("explanation"),
+            })
+        }
         _ => StopReason::EndTurn,
     }
 }
@@ -1895,6 +1914,130 @@ mod tests {
             assert_eq!(error.kind, *want_kind, "{error_type}");
             assert_eq!(error.backoff_hint.is_some(), *want_hint, "{error_type}");
             assert!(error.message.contains(message), "{error_type}");
+        }
+    }
+
+    fn refusal(category: Option<&str>, explanation: Option<&str>) -> StopReason {
+        StopReason::Refusal(Refusal {
+            category: category.map(str::to_owned),
+            explanation: explanation.map(str::to_owned),
+        })
+    }
+
+    /// Every `stop_reason`, and every documented `stop_details` shape, as the
+    /// stream delivers them: details on `delta` alongside `stop_reason`, at
+    /// the event level, null, partial, missing, or with a category the docs
+    /// do not list yet. A refusal is never `Error` and never `EndTurn`.
+    #[test]
+    fn stream_decoder_maps_stop_reasons_and_refusal_details() {
+        let details = json!({
+            "type": "refusal",
+            "category": "cyber",
+            "explanation": "This request was flagged by the cyber classifier.",
+            "recommended_model": "claude-opus-4-1",
+        });
+        let cases = [
+            (
+                "end turn",
+                json!({"delta": {"stop_reason": "end_turn"}}),
+                StopReason::EndTurn,
+            ),
+            (
+                "stop sequence",
+                json!({"delta": {"stop_reason": "stop_sequence"}}),
+                StopReason::EndTurn,
+            ),
+            (
+                "tool use",
+                json!({"delta": {"stop_reason": "tool_use"}}),
+                StopReason::ToolUse,
+            ),
+            (
+                "max tokens",
+                json!({"delta": {"stop_reason": "max_tokens"}}),
+                StopReason::MaxTokens,
+            ),
+            (
+                "pause turn",
+                json!({"delta": {"stop_reason": "pause_turn"}}),
+                StopReason::Interrupted,
+            ),
+            (
+                "refusal with details on delta",
+                json!({"delta": {"stop_reason": "refusal", "stop_details": details}}),
+                refusal(
+                    Some("cyber"),
+                    Some("This request was flagged by the cyber classifier."),
+                ),
+            ),
+            (
+                "refusal with details on the event",
+                json!({"delta": {"stop_reason": "refusal"}, "stop_details": details}),
+                refusal(
+                    Some("cyber"),
+                    Some("This request was flagged by the cyber classifier."),
+                ),
+            ),
+            (
+                "refusal with null details",
+                json!({"delta": {"stop_reason": "refusal", "stop_details": {
+                    "type": "refusal", "category": null, "explanation": null
+                }}}),
+                refusal(None, None),
+            ),
+            (
+                "refusal without details",
+                json!({"delta": {"stop_reason": "refusal"}}),
+                refusal(None, None),
+            ),
+            (
+                "refusal with an unknown category",
+                json!({"delta": {"stop_reason": "refusal", "stop_details": {
+                    "type": "refusal", "category": "some_future_category"
+                }}}),
+                refusal(Some("some_future_category"), None),
+            ),
+            (
+                "details ignored for other stop reasons",
+                json!({"delta": {"stop_reason": "end_turn", "stop_details": details}}),
+                StopReason::EndTurn,
+            ),
+        ];
+        let request = sample_request(Vec::new());
+        for (name, delta, expected) in cases {
+            let mut decoder = AnthropicStreamDecoder::new(&request);
+            decoder
+                .decode(&json!({"type": "message_start", "message": {"id": "msg_test"}}))
+                .expect(name);
+            let mut delta = delta;
+            delta["type"] = json!("message_delta");
+            decoder.decode(&delta).expect(name);
+            let events = decoder
+                .decode(&json!({"type": "message_stop"}))
+                .expect(name);
+            let [StreamEvent::MessageEnd { stop_reason, .. }] = events.as_slice() else {
+                panic!("{name}: expected MessageEnd, got {events:?}");
+            };
+            assert_eq!(stop_reason, &expected, "{name}");
+        }
+    }
+
+    /// The non-streaming body carries `stop_details` at the top level.
+    #[test]
+    fn decode_stop_reason_reads_top_level_refusal_details() {
+        let cases = [
+            (json!({}), StopReason::EndTurn),
+            (json!({"stop_reason": "tool_use"}), StopReason::ToolUse),
+            (
+                json!({"stop_reason": "refusal", "stop_details": {
+                    "type": "refusal", "category": "bio", "explanation": "no"
+                }}),
+                refusal(Some("bio"), Some("no")),
+            ),
+            (json!({"stop_reason": "refusal"}), refusal(None, None)),
+        ];
+        for (response, expected) in cases {
+            assert_eq!(decode_stop_reason(&response), expected, "{response}");
         }
     }
 

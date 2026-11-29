@@ -328,6 +328,7 @@ mod tests {
                 error: "earlier input hook failed".to_owned(),
                 cancelled: false,
                 retryable: true,
+                refusal: None,
             },
         ] {
             assert!(!foreground.observe(&payload).unwrap(), "{payload:?}");
@@ -358,6 +359,7 @@ mod tests {
                 error: "unrelated failure".to_owned(),
                 cancelled: false,
                 retryable: false,
+                refusal: None,
             },
             SessionEventPayload::TurnCompleted {
                 turn_id: TurnId::from("earlier-turn"),
@@ -390,6 +392,7 @@ mod tests {
                     error: "provider unavailable".to_owned(),
                     cancelled: false,
                     retryable: true,
+                    refusal: None,
                 },
                 "provider unavailable",
             ),

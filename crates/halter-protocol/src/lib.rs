@@ -445,7 +445,7 @@ impl Usage {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 /// Why an assistant message ended.
 pub enum StopReason {
@@ -459,6 +459,42 @@ pub enum StopReason {
     MaxTokens,
     /// The provider or runtime reported an error.
     Error,
+    /// The provider's safety or policy layer declined to continue. Any
+    /// partial output in the message is incomplete and must not be acted on.
+    Refusal(Refusal),
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+/// Details of a provider refusal, as far as the provider reports them.
+pub struct Refusal {
+    /// Provider-defined category, passed through verbatim (Anthropic
+    /// `stop_details.category`, OpenAI `content_filter` or a policy error
+    /// code, a Gemini finish reason such as `SAFETY`). Open-ended: unknown
+    /// categories are preserved, not mapped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// Human-readable explanation or refusal text from the provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<String>,
+}
+
+/// A refusal is also an error value, so it can travel through `anyhow` and be
+/// recovered with `downcast_ref::<Refusal>()`.
+impl std::error::Error for Refusal {}
+
+impl fmt::Display for Refusal {
+    /// `provider refused the request (category: cyber): <explanation>`, with
+    /// either clause omitted when the provider did not report it.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("provider refused the request")?;
+        if let Some(category) = &self.category {
+            write!(f, " (category: {category})")?;
+        }
+        match &self.explanation {
+            Some(explanation) => write!(f, ": {explanation}"),
+            None => Ok(()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Default)]
@@ -1204,6 +1240,11 @@ pub enum SessionEventPayload {
         /// field deserialize cleanly.
         #[serde(default)]
         retryable: bool,
+        /// Set when the turn ended because the provider refused; the refused
+        /// assistant message is logged as `MessageRecorded`, never entered
+        /// into the transcript. Absent for every other failure.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refusal: Option<Refusal>,
     },
     Lagged {
         dropped_events: u64,
@@ -2221,8 +2262,115 @@ pub struct SubagentResult {
 mod tests {
     use bytes::Bytes;
     use proptest::prelude::*;
+    use serde_json::json;
 
     use super::*;
+
+    /// Persisted logs carry the stop reason as a bare string; the refusal
+    /// variant is an object. Old strings still decode, unknown categories
+    /// survive a round trip, and absent details are omitted, not `null`.
+    #[test]
+    fn stop_reason_wire_shape_round_trips() {
+        let refusal = |category: Option<&str>, explanation: Option<&str>| {
+            StopReason::Refusal(Refusal {
+                category: category.map(str::to_owned),
+                explanation: explanation.map(str::to_owned),
+            })
+        };
+        let cases = [
+            (StopReason::EndTurn, json!("end_turn")),
+            (StopReason::Error, json!("error")),
+            (StopReason::MaxTokens, json!("max_tokens")),
+            (refusal(None, None), json!({"refusal": {}})),
+            (
+                refusal(Some("cyber"), Some("why")),
+                json!({"refusal": {"category": "cyber", "explanation": "why"}}),
+            ),
+            (
+                refusal(Some("some_future_category"), None),
+                json!({"refusal": {"category": "some_future_category"}}),
+            ),
+        ];
+        for (stop_reason, wire) in cases {
+            assert_eq!(serde_json::to_value(&stop_reason).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<StopReason>(wire).unwrap(),
+                stop_reason
+            );
+        }
+        // Providers may send explicit nulls; they read as absent.
+        assert_eq!(
+            serde_json::from_value::<StopReason>(
+                json!({"refusal": {"category": null, "explanation": null}})
+            )
+            .unwrap(),
+            refusal(None, None)
+        );
+        assert!(serde_json::from_value::<StopReason>(json!("refused")).is_err());
+    }
+
+    #[test]
+    fn refusal_display_names_what_the_provider_reported() {
+        let cases = [
+            (None, None, "provider refused the request"),
+            (
+                Some("bio"),
+                None,
+                "provider refused the request (category: bio)",
+            ),
+            (None, Some("no"), "provider refused the request: no"),
+            (
+                Some("bio"),
+                Some("no"),
+                "provider refused the request (category: bio): no",
+            ),
+        ];
+        for (category, explanation, expected) in cases {
+            let refusal = Refusal {
+                category: category.map(str::to_owned),
+                explanation: explanation.map(str::to_owned),
+            };
+            assert_eq!(refusal.to_string(), expected);
+            // It travels as an error value and comes back intact.
+            let error: Box<dyn std::error::Error + Send + Sync> = Box::new(refusal.clone());
+            assert_eq!(error.downcast_ref::<Refusal>(), Some(&refusal));
+        }
+    }
+
+    /// `TurnFailed.refusal` is additive: historical events without it decode
+    /// as `None`, and a `None` is not written.
+    #[test]
+    fn turn_failed_refusal_is_optional_on_the_wire() {
+        let legacy = json!({
+            "kind": "turn_failed",
+            "turn_id": "t1",
+            "error": "boom",
+        });
+        let decoded: SessionEventPayload = serde_json::from_value(legacy.clone()).unwrap();
+        let SessionEventPayload::TurnFailed { refusal, .. } = &decoded else {
+            panic!("decoded {decoded:?}");
+        };
+        assert_eq!(refusal, &None);
+        let encoded = serde_json::to_value(&decoded).unwrap();
+        assert!(encoded.get("refusal").is_none(), "{encoded}");
+
+        let refused = SessionEventPayload::TurnFailed {
+            turn_id: TurnId::from("t1"),
+            error: "provider refused the request".to_owned(),
+            cancelled: false,
+            retryable: false,
+            refusal: Some(Refusal {
+                category: Some("cyber".to_owned()),
+                explanation: None,
+            }),
+        };
+        let encoded = serde_json::to_value(&refused).unwrap();
+        assert_eq!(encoded["refusal"], json!({"category": "cyber"}));
+        assert_eq!(
+            serde_json::from_value::<SessionEventPayload>(encoded).unwrap(),
+            refused
+        );
+    }
 
     #[test]
     fn harness_mark_survives_serialization_and_only_harness_messages_carry_it() {
