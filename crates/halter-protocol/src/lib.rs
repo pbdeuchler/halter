@@ -267,6 +267,8 @@ pub enum ProviderKind {
     OpenAi,
     /// OpenRouter passthrough APIs.
     OpenRouter,
+    /// Google Gemini GenerateContent API.
+    Google,
     /// Deterministic local test provider.
     Fake,
 }
@@ -281,6 +283,8 @@ pub enum ApiKind {
     OpenAiResponses,
     /// OpenAI-compatible Chat Completions API.
     OpenAiChat,
+    /// Google Gemini `generateContent` / `streamGenerateContent` API.
+    GoogleGenerateContent,
     /// Local fake provider.
     Fake,
 }

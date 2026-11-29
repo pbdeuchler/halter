@@ -161,6 +161,7 @@ impl HarnessConfig {
             ConfiguredProvider::OpenAi,
             ConfiguredProvider::Anthropic,
             ConfiguredProvider::OpenRouter,
+            ConfiguredProvider::Google,
         ] {
             if self
                 .provider_config(provider)
@@ -280,6 +281,8 @@ pub struct ProvidersConfig {
     pub anthropic: Option<ProviderConfig>,
     #[serde(default)]
     pub openrouter: Option<ProviderConfig>,
+    #[serde(default)]
+    pub google: Option<ProviderConfig>,
 }
 
 impl ProvidersConfig {
@@ -288,6 +291,7 @@ impl ProvidersConfig {
             ("openai", self.openai.as_ref()),
             ("anthropic", self.anthropic.as_ref()),
             ("openrouter", self.openrouter.as_ref()),
+            ("google", self.google.as_ref()),
         ] {
             if let Some(config) = config {
                 validate_provider_config(name, config)?;
@@ -304,6 +308,7 @@ impl ProvidersConfig {
             ConfiguredProvider::OpenAi => self.openai.as_ref(),
             ConfiguredProvider::Anthropic => self.anthropic.as_ref(),
             ConfiguredProvider::OpenRouter => self.openrouter.as_ref(),
+            ConfiguredProvider::Google => self.google.as_ref(),
         }
     }
 }
@@ -502,6 +507,8 @@ pub enum ConfiguredProvider {
     OpenAi,
     #[serde(rename = "openrouter")]
     OpenRouter,
+    #[serde(rename = "google")]
+    Google,
 }
 
 impl ConfiguredProvider {
@@ -512,6 +519,7 @@ impl ConfiguredProvider {
             Self::Anthropic => "anthropic",
             Self::OpenAi => "openai",
             Self::OpenRouter => "openrouter",
+            Self::Google => "google",
         }
     }
 
@@ -522,6 +530,7 @@ impl ConfiguredProvider {
             Self::Anthropic => ProviderKind::Anthropic,
             Self::OpenAi => ProviderKind::OpenAi,
             Self::OpenRouter => ProviderKind::OpenRouter,
+            Self::Google => ProviderKind::Google,
         }
     }
 
@@ -532,6 +541,7 @@ impl ConfiguredProvider {
             Self::Anthropic => ApiKind::AnthropicMessages,
             Self::OpenAi => ApiKind::OpenAiResponses,
             Self::OpenRouter => ApiKind::OpenAiResponses,
+            Self::Google => ApiKind::GoogleGenerateContent,
         }
     }
 
@@ -542,6 +552,7 @@ impl ConfiguredProvider {
             Self::Anthropic => "ANTHROPIC_API_KEY",
             Self::OpenAi => "OPENAI_API_KEY",
             Self::OpenRouter => "OPENROUTER_API_KEY",
+            Self::Google => "GEMINI_API_KEY",
         }
     }
 
@@ -552,6 +563,7 @@ impl ConfiguredProvider {
             Self::Anthropic => "https://api.anthropic.com",
             Self::OpenAi => "https://api.openai.com",
             Self::OpenRouter => "https://openrouter.ai/api",
+            Self::Google => "https://generativelanguage.googleapis.com/v1beta",
         }
     }
 }
@@ -1077,7 +1089,8 @@ fn validate_provider_config(name: &str, provider: &ProviderConfig) -> anyhow::Re
         }
         normalized_openrouter_routing(&format!("providers.{name}.routing"), routing)?;
     }
-    if name == ConfiguredProvider::Anthropic.as_str() {
+    if name == ConfiguredProvider::Anthropic.as_str() || name == ConfiguredProvider::Google.as_str()
+    {
         for (key, set) in [
             ("strict_tools", provider.strict_tools.is_some()),
             (
@@ -3030,6 +3043,71 @@ stream_idle_secs = 0
         };
 
         assert_eq!(model.provider.api_kind(), ApiKind::OpenAiResponses);
+    }
+
+    #[test]
+    fn google_provider_config_defaults_and_rejects_unsupported_provider_options() {
+        let model = ModelConfig {
+            provider: ConfiguredProvider::Google,
+            model: "gemini-2.5-pro".to_owned(),
+            max_input_tokens: None,
+            max_output_tokens: None,
+            reasoning: Some(ReasoningEffort::High),
+            tokens_per_minute: None,
+        };
+        assert_eq!(model.provider.provider_kind(), ProviderKind::Google);
+        assert_eq!(model.provider.api_kind(), ApiKind::GoogleGenerateContent);
+        assert_eq!(model.provider.api_key_env_var(), "GEMINI_API_KEY");
+        assert_eq!(
+            model.provider.default_base_url(),
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+
+        let err = resolve_provider_runtime_config(ConfiguredProvider::Google, None, |_| Ok(None))
+            .expect_err("missing GEMINI_API_KEY should fail");
+        assert!(err.to_string().contains("GEMINI_API_KEY"));
+
+        for (label, toml_text) in [
+            (
+                "strict_tools",
+                r#"
+version = 1
+[models.default]
+provider = "google"
+model = "gemini-2.5-pro"
+[providers.google]
+strict_tools = true
+"#,
+            ),
+            (
+                "include_encrypted_reasoning",
+                r#"
+version = 1
+[models.default]
+provider = "google"
+model = "gemini-2.5-pro"
+[providers.google]
+include_encrypted_reasoning = false
+"#,
+            ),
+            (
+                "routing",
+                r#"
+version = 1
+[models.default]
+provider = "google"
+model = "gemini-2.5-pro"
+[providers.google.routing]
+order = ["google-vertex"]
+"#,
+            ),
+        ] {
+            let parsed: HarnessConfig = toml::from_str(toml_text).expect("parse toml");
+            assert!(
+                parsed.validate().is_err(),
+                "google config with {label} must fail validation"
+            );
+        }
     }
 
     #[test]

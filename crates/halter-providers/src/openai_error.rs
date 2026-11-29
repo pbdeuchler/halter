@@ -138,11 +138,22 @@ pub(crate) fn classify_error_payload(
 }
 
 /// 5xx-class tags emitted in-band by some providers (Anthropic `api_error` /
-/// `overloaded_error`, OpenAI `server_error`). Retryable by nature: the API
+/// `overloaded_error`, OpenAI `server_error`, Google `UNAVAILABLE` /
+/// `INTERNAL` / `DEADLINE_EXCEEDED` / `ABORTED`). Retryable by nature: the API
 /// failed, the request did not get rejected.
 fn api_error_has_transient_tag(error: &ApiError) -> bool {
-    api_error_tags(error)
-        .any(|tag| matches!(tag, "overloaded_error" | "api_error" | "server_error"))
+    api_error_tags(error).any(|tag| {
+        matches!(
+            tag,
+            "overloaded_error"
+                | "api_error"
+                | "server_error"
+                | "UNAVAILABLE"
+                | "INTERNAL"
+                | "DEADLINE_EXCEEDED"
+                | "ABORTED"
+        )
+    })
 }
 
 fn openai_api_error_is_explicit_fatal(error: &ApiError) -> bool {
@@ -160,6 +171,11 @@ fn openai_api_error_is_explicit_fatal(error: &ApiError) -> bool {
                 | "context_length_exceeded"
                 | "content_policy_violation"
                 | "invalid_api_key"
+                | "INVALID_ARGUMENT"
+                | "PERMISSION_DENIED"
+                | "UNAUTHENTICATED"
+                | "NOT_FOUND"
+                | "FAILED_PRECONDITION"
         )
     })
 }
@@ -190,6 +206,7 @@ pub(crate) fn openai_api_error_is_rate_limit(error: &ApiError) -> bool {
         || error.r#type.as_deref() == Some("requests")
         || error.r#type.as_deref() == Some("tokens")
         || error.r#type.as_deref() == Some("rate_limit_error")
+        || error.r#type.as_deref() == Some("RESOURCE_EXHAUSTED")
 }
 
 pub(crate) fn openai_api_error_retry_after(error: &ApiError) -> Option<Duration> {

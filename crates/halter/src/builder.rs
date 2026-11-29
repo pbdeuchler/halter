@@ -20,9 +20,9 @@ use halter_protocol::{
 };
 use halter_providers::{
     AnthropicProvider, DefaultProviderErrorClassifier, FullTurnJudgePlan, FullTurnPanelist,
-    ModelJudgeMember, ModelJudgeProvider, ModelRegistry, OpenAiOAuthCredentials, OpenAiProvider,
-    OpenRouterProvider, Provider, ProviderErrorClassifier, ProviderTimeouts, ResiliencePolicy,
-    ResponsesOptions, RetryPolicy,
+    GoogleOptions, GoogleProvider, ModelJudgeMember, ModelJudgeProvider, ModelRegistry,
+    OpenAiOAuthCredentials, OpenAiProvider, OpenRouterProvider, Provider, ProviderErrorClassifier,
+    ProviderTimeouts, ResiliencePolicy, ResponsesOptions, RetryPolicy,
 };
 use halter_runtime::{
     CleanWindow, CompactionStrategy, ContextSettings, DefaultContextManager,
@@ -1096,6 +1096,15 @@ fn build_provider(
                 classifier,
             )?)
         }
+        ConfiguredProvider::Google => Arc::new(GoogleProvider::new_with_headers_and_resilience(
+            api_key_auth(provider)?,
+            provider.base_url.clone(),
+            &provider.headers,
+            provider.temperature,
+            GoogleOptions::default(),
+            resilience_policy,
+            classifier,
+        )?),
     };
     Ok(provider)
 }

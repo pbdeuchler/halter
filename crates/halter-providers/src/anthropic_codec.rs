@@ -11,15 +11,17 @@ use halter_protocol::{
 };
 use serde_json::{Map, Value, json};
 
+#[cfg(test)]
 use crate::codec_common::{
-    canonical_tool_name, in_band_messages, leading_system_text, normalized_tool_call_id,
+    COMPACTED_CONTEXT_CLOSE, COMPACTED_CONTEXT_OPEN, COMPACTED_CONTEXT_TYPE,
+};
+use crate::codec_common::{
+    canonical_tool_name, compacted_context_item, in_band_messages, leading_system_text,
+    normalized_tool_call_id, render_compacted_prefix, render_compaction_messages,
     tool_name_for_provider,
 };
 
 const CACHE_CONTROL_EPHEMERAL: &str = "ephemeral";
-const COMPACTED_CONTEXT_TYPE: &str = "halter_compacted_context";
-const COMPACTED_CONTEXT_OPEN: &str = "<compacted_context>";
-const COMPACTED_CONTEXT_CLOSE: &str = "</compacted_context>";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ThinkingMode {
@@ -1092,90 +1094,6 @@ fn response_text(response: &Value) -> String {
         .filter_map(|block| match block.get("type").and_then(Value::as_str) {
             Some("text") => block.get("text").and_then(Value::as_str),
             _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn compacted_context_item(text: String) -> Value {
-    json!({
-        "type": COMPACTED_CONTEXT_TYPE,
-        "text": text,
-    })
-}
-
-fn render_compacted_prefix(items: &[Value]) -> Option<String> {
-    if items.is_empty() {
-        return None;
-    }
-    let rendered = items
-        .iter()
-        .map(render_compacted_prefix_item)
-        .filter(|text| !text.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    if rendered.trim().is_empty() {
-        None
-    } else {
-        Some(format!(
-            "{COMPACTED_CONTEXT_OPEN}\n{rendered}\n{COMPACTED_CONTEXT_CLOSE}"
-        ))
-    }
-}
-
-fn render_compacted_prefix_item(item: &Value) -> String {
-    if item.get("type").and_then(Value::as_str) == Some(COMPACTED_CONTEXT_TYPE)
-        && let Some(text) = item.get("text").and_then(Value::as_str)
-    {
-        return text.to_owned();
-    }
-    item.to_string()
-}
-
-fn render_compaction_messages(messages: &[Message]) -> String {
-    if messages.is_empty() {
-        return "No prior messages are eligible for compaction.".to_owned();
-    }
-    messages
-        .iter()
-        .map(render_compaction_message)
-        .collect::<Vec<_>>()
-        .join("\n\n")
-}
-
-fn render_compaction_message(message: &Message) -> String {
-    match message {
-        Message::System(system) => format!("system:\n{}", system.text),
-        Message::User(user) => format!("user:\n{}", render_user_parts(&user.parts)),
-        Message::Assistant(assistant) => {
-            // Thinking stays out: quoting it back as text is what the API
-            // refuses as reasoning extraction, and the summary needs what
-            // was said and done, not how it was reasoned.
-            let parts = assistant
-                .parts
-                .iter()
-                .filter_map(|part| match part {
-                    AssistantPart::Text { text } => Some(text.clone()),
-                    AssistantPart::Thinking(_) => None,
-                    AssistantPart::ToolCall(call) => {
-                        Some(format!("[tool_call {}]\n{}", call.name, call.arguments))
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            format!("assistant:\n{parts}")
-        }
-        Message::Tool(tool) => format!("tool_result {}:\n{}", tool.call_id, tool.to_model_string()),
-    }
-}
-
-fn render_user_parts(parts: &[UserPart]) -> String {
-    parts
-        .iter()
-        .map(|part| match part {
-            UserPart::Text { text } => text.clone(),
-            UserPart::Image { media_type, .. } => format!("[image: {media_type}]"),
-            UserPart::Document { media_type, .. } => format!("[document: {media_type}]"),
         })
         .collect::<Vec<_>>()
         .join("\n")

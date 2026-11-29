@@ -17,6 +17,8 @@ mod anthropic;
 mod anthropic_codec;
 mod codec_common;
 mod fake;
+mod google;
+mod google_codec;
 mod header_overrides;
 mod http_client;
 mod model_judge;
@@ -50,6 +52,7 @@ use tokio_util::sync::CancellationToken;
 
 pub use anthropic::AnthropicProvider;
 pub use fake::FakeProvider;
+pub use google::{GoogleAuthMode, GoogleOptions, GoogleProvider};
 pub use halter_protocol::ProviderErrorKind;
 pub use model_judge::{
     Candidate, FullTurnJudgePlan, FullTurnPanelist, MODEL_JUDGE_RANK_TOOL,
