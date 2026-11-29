@@ -10,10 +10,13 @@ use async_openai::types::responses::{
 use halter_protocol::{
     ApiKind, AssistantPart, BlockId, Message, MessageId, OpenRouterRouting,
     ProviderCompactionRejected, ProviderCompactionRequest, ProviderCompactionResponse,
-    ProviderKind, ProviderRequest, ReasoningEffort, StopReason, StreamEvent, Usage, UserPart,
+    ProviderKind, ProviderRequest, ReasoningEffort, Refusal, StopReason, StreamEvent, Usage,
+    UserPart,
 };
 use serde_json::{Map, Value, json};
 use tracing::warn;
+
+use crate::openai_error::is_refusal_reason;
 
 use crate::codec_common::{
     assistant_text, bounded_provider_id, bounded_provider_id_with_prefix, canonical_tool_name,
@@ -325,6 +328,7 @@ pub(crate) fn decode_responses_response(
         id: message_id.clone(),
     }];
     let mut saw_tool_call = false;
+    let mut refusal_text: Option<&str> = None;
 
     for item in response
         .get("output")
@@ -336,6 +340,10 @@ pub(crate) fn decode_responses_response(
             "message" => {
                 if let Some(content) = item.get("content").and_then(Value::as_array) {
                     for block in content {
+                        if block.get("type").and_then(Value::as_str) == Some("refusal") {
+                            refusal_text = block.get("refusal").and_then(Value::as_str);
+                            continue;
+                        }
                         if let Some(text) = block
                             .get("text")
                             .and_then(Value::as_str)
@@ -411,7 +419,19 @@ pub(crate) fn decode_responses_response(
     });
     events.push(StreamEvent::MessageEnd {
         id: message_id,
-        stop_reason: decode_responses_stop_reason(response, saw_tool_call),
+        stop_reason: responses_stop_reason(
+            response
+                .pointer("/incomplete_details/reason")
+                .and_then(Value::as_str),
+            response.get("error").and_then(|error| {
+                Some((
+                    error.get("code")?.as_str()?,
+                    error.get("message").and_then(Value::as_str).unwrap_or(""),
+                ))
+            }),
+            refusal_text,
+            saw_tool_call,
+        ),
         response_id: response_output_response_id(response),
     });
     Ok(events)
@@ -426,6 +446,9 @@ pub(crate) struct ResponsesStreamDecoder {
     message_id: Option<MessageId>,
     started: bool,
     saw_tool_call: bool,
+    /// Refusal text from `response.refusal.*` events or a `refusal` content
+    /// part. Kept out of the message text: it decides the stop reason.
+    refusal: Option<String>,
     active_text: Option<PendingTextBlock>,
     active_reasoning: Option<PendingReasoningBlock>,
     active_tool_calls: BTreeMap<String, PendingToolCallBlock>,
@@ -469,6 +492,7 @@ impl ResponsesStreamDecoder {
             message_id: None,
             started: false,
             saw_tool_call: false,
+            refusal: None,
             active_text: None,
             active_reasoning: None,
             active_tool_calls: BTreeMap::new(),
@@ -522,10 +546,12 @@ impl ResponsesStreamDecoder {
                 self.finish_text_block(Some(&event.text), &mut events);
             }
             ResponseStreamEvent::ResponseRefusalDelta(event) => {
-                self.push_text_delta(&event.delta, &mut events);
+                self.refusal
+                    .get_or_insert_with(String::new)
+                    .push_str(&event.delta);
             }
             ResponseStreamEvent::ResponseRefusalDone(event) => {
-                self.finish_text_block(Some(&event.refusal), &mut events);
+                self.refusal = Some(event.refusal);
             }
             ResponseStreamEvent::ResponseReasoningSummaryPartAdded(_) => {
                 self.start_reasoning_summary_part(&mut events);
@@ -565,6 +591,12 @@ impl ResponsesStreamDecoder {
             ResponseStreamEvent::ResponseOutputItemDone(event) => match event.item {
                 OutputItem::Message(message) => {
                     self.finish_text_block(Some(&output_message_text(&message)), &mut events);
+                    if let Some(refusal) = message.content.iter().find_map(|part| match part {
+                        OutputMessageContent::Refusal(part) => Some(part.refusal.clone()),
+                        OutputMessageContent::OutputText(_) => None,
+                    }) {
+                        self.refusal = Some(refusal);
+                    }
                 }
                 OutputItem::Reasoning(reasoning) => {
                     let text = reasoning_item_text(&reasoning);
@@ -590,12 +622,29 @@ impl ResponsesStreamDecoder {
             ResponseStreamEvent::ResponseIncomplete(event) => {
                 self.finish_response(&event.response, &mut events);
             }
+            // A policy block is a refusal, not a transport failure: it ends
+            // the message so the runtime can report it as one.
+            ResponseStreamEvent::ResponseFailed(event)
+                if event
+                    .response
+                    .error
+                    .as_ref()
+                    .is_some_and(|error| is_refusal_reason(&error.code)) =>
+            {
+                self.finish_response(&event.response, &mut events);
+            }
             ResponseStreamEvent::ResponseFailed(event) => {
                 anyhow::bail!(response_failure_message(&event.response));
             }
-            ResponseStreamEvent::ResponseError(event) => {
-                anyhow::bail!("failed to execute provider request: {}", event.message);
-            }
+            ResponseStreamEvent::ResponseError(event) => match event.code {
+                Some(code) if is_refusal_reason(&code) => {
+                    events = self.refuse(Refusal {
+                        category: Some(code),
+                        explanation: Some(event.message),
+                    });
+                }
+                _ => anyhow::bail!("failed to execute provider request: {}", event.message),
+            },
             ResponseStreamEvent::ResponseInProgress(_)
             | ResponseStreamEvent::ResponseContentPartAdded(_)
             | ResponseStreamEvent::ResponseContentPartDone(_)
@@ -937,9 +986,36 @@ impl ResponsesStreamDecoder {
                 .message_id
                 .clone()
                 .expect("message id initialized before message end"),
-            stop_reason: decode_responses_stop_reason_from_response(response, self.saw_tool_call),
+            stop_reason: responses_stop_reason(
+                response
+                    .incomplete_details
+                    .as_ref()
+                    .map(|details| details.reason.as_str()),
+                response
+                    .error
+                    .as_ref()
+                    .map(|error| (error.code.as_str(), error.message.as_str())),
+                self.refusal.as_deref(),
+                self.saw_tool_call,
+            ),
             response_id: self.response_id.clone(),
         });
+    }
+
+    /// End the message as refused: for a policy block the provider reports
+    /// as an error (an `error` frame or HTTP body) rather than as a response.
+    pub(crate) fn refuse(&mut self, refusal: Refusal) -> Vec<StreamEvent> {
+        let mut events = Vec::new();
+        self.ensure_message_started(None, &mut events);
+        events.push(StreamEvent::MessageEnd {
+            id: self
+                .message_id
+                .clone()
+                .expect("message id initialized before message end"),
+            stop_reason: StopReason::Refusal(refusal),
+            response_id: self.response_id.clone(),
+        });
+        events
     }
 
     fn remember_response_id(&mut self, response_id: &str) {
@@ -1529,49 +1605,69 @@ fn encode_openai_reasoning(
     Some(Value::Object(body))
 }
 
-#[cfg(test)]
-fn decode_responses_stop_reason(response: &Value, saw_tool_call: bool) -> StopReason {
-    if saw_tool_call {
-        return StopReason::ToolUse;
-    }
-    match response
-        .pointer("/incomplete_details/reason")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-    {
-        "max_output_tokens" | "max_completion_tokens" => StopReason::MaxTokens,
-        _ => StopReason::EndTurn,
-    }
-}
-
-fn decode_responses_stop_reason_from_response(
-    response: &Response,
+/// The Responses stop decision, shared by the stream decoder and the JSON
+/// decoder. A refusal (refusal text, a policy error code, or a safety
+/// `incomplete_details.reason`) outranks tool calls: refused output never
+/// runs. The category is the provider's code or reason, verbatim.
+fn responses_stop_reason(
+    incomplete_reason: Option<&str>,
+    error: Option<(&str, &str)>,
+    refusal_text: Option<&str>,
     saw_tool_call: bool,
 ) -> StopReason {
+    let policy_error = error.filter(|(code, _)| is_refusal_reason(code));
+    let filtered = incomplete_reason.filter(|reason| is_refusal_reason(reason));
+    let refusal_text = refusal_text.filter(|text| !text.is_empty());
+    if refusal_text.is_some() || policy_error.is_some() || filtered.is_some() {
+        return StopReason::Refusal(Refusal {
+            category: policy_error
+                .map(|(code, _)| code)
+                .or(filtered)
+                .map(str::to_owned),
+            explanation: refusal_text
+                .or(policy_error.map(|(_, message)| message))
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned),
+        });
+    }
     if saw_tool_call {
         return StopReason::ToolUse;
     }
-    match response
-        .incomplete_details
-        .as_ref()
-        .map(|details| details.reason.as_str())
-        .unwrap_or_default()
-    {
+    match incomplete_reason.unwrap_or_default() {
         "max_output_tokens" | "max_completion_tokens" => StopReason::MaxTokens,
         _ => StopReason::EndTurn,
     }
 }
 
+/// OpenRouter reports the upstream reason in `native_finish_reason` (e.g.
+/// Gemini `SAFETY`), which is the more specific category; `message.refusal`
+/// carries OpenAI's refusal text.
 #[cfg(test)]
 fn decode_chat_stop_reason(choice: &Value) -> StopReason {
-    match choice
+    let finish_reason = choice
         .get("finish_reason")
         .and_then(Value::as_str)
-        .unwrap_or("stop")
+        .unwrap_or("stop");
+    let native = choice.get("native_finish_reason").and_then(Value::as_str);
+    let refusal_text = choice
+        .pointer("/message/refusal")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty());
+    if is_refusal_reason(finish_reason)
+        || native.is_some_and(is_refusal_reason)
+        || refusal_text.is_some()
     {
+        return StopReason::Refusal(Refusal {
+            category: native
+                .filter(|native| is_refusal_reason(native))
+                .or(Some(finish_reason).filter(|reason| is_refusal_reason(reason)))
+                .map(str::to_owned),
+            explanation: refusal_text.map(str::to_owned),
+        });
+    }
+    match finish_reason {
         "tool_calls" | "function_call" => StopReason::ToolUse,
         "length" => StopReason::MaxTokens,
-        "content_filter" => StopReason::Error,
         _ => StopReason::EndTurn,
     }
 }
@@ -1714,21 +1810,17 @@ fn openrouter_compaction_content_text(content: &Value) -> Option<&str> {
         .or_else(|| content.get("output_text").and_then(Value::as_str))
 }
 
+/// The message's output text. Refusal parts are not text: the decoder reads
+/// them into the stop reason instead.
 fn output_message_text(message: &OutputMessage) -> String {
     message
         .content
         .iter()
-        .map(output_message_content_text)
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join("")
-}
-
-fn output_message_content_text(content: &OutputMessageContent) -> String {
-    match content {
-        OutputMessageContent::OutputText(text) => text.text.clone(),
-        OutputMessageContent::Refusal(refusal) => refusal.refusal.clone(),
-    }
+        .filter_map(|content| match content {
+            OutputMessageContent::OutputText(text) => Some(text.text.as_str()),
+            OutputMessageContent::Refusal(_) => None,
+        })
+        .collect()
 }
 
 fn summary_part_text(part: &SummaryPart) -> String {
@@ -3396,6 +3488,289 @@ mod tests {
                 .iter()
                 .any(|tool| tool["function"]["name"] == "fs_read")
         );
+    }
+
+    /// Every way a Responses stream reports a policy block ends the message
+    /// as a refusal (outranking a tool call) and never leaks refusal text as
+    /// assistant text; other failures stay errors.
+    #[test]
+    fn responses_stream_decoder_maps_refusals() {
+        fn response(status: &str, extra: Value) -> Value {
+            let mut response = json!({
+                "id": "resp_1", "created_at": 0, "model": "gpt-5",
+                "object": "response", "output": [], "status": status
+            });
+            response
+                .as_object_mut()
+                .expect("object")
+                .extend(extra.as_object().expect("object").clone());
+            response
+        }
+        fn end(kind: &str, status: &str, extra: Value) -> Value {
+            json!({"type": kind, "sequence_number": 9, "response": response(status, extra)})
+        }
+        fn refusal(category: Option<&str>, explanation: Option<&str>) -> StopReason {
+            StopReason::Refusal(Refusal {
+                category: category.map(str::to_owned),
+                explanation: explanation.map(str::to_owned),
+            })
+        }
+        let completed = end("response.completed", "completed", json!({}));
+        let refusal_delta = |delta: &str| {
+            json!({"type": "response.refusal.delta", "sequence_number": 1, "item_id": "msg_1",
+                   "output_index": 0, "content_index": 0, "delta": delta})
+        };
+        let refusal_message = json!({
+            "type": "response.output_item.done", "sequence_number": 3, "output_index": 0,
+            "item": {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+                     "content": [{"type": "refusal", "refusal": "I can't help with that."}]}
+        });
+        let tool_call_added = json!({
+            "type": "response.output_item.added", "sequence_number": 1, "output_index": 1,
+            "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1",
+                     "name": "fs_read", "arguments": "", "status": "in_progress"}
+        });
+        let tool_call_done = json!({
+            "type": "response.output_item.done", "sequence_number": 2, "output_index": 1,
+            "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1",
+                     "name": "fs_read", "arguments": "{}", "status": "completed"}
+        });
+        let text = json!({"type": "response.output_text.delta", "sequence_number": 1,
+                          "item_id": "msg_1", "output_index": 0, "content_index": 0,
+                          "delta": "hi", "logprobs": []});
+        let failed = |code: &str| {
+            end(
+                "response.failed",
+                "failed",
+                json!({"error": {"code": code, "message": "blocked"}}),
+            )
+        };
+        let incomplete = |reason: &str| {
+            end(
+                "response.incomplete",
+                "incomplete",
+                json!({"incomplete_details": {"reason": reason}}),
+            )
+        };
+        let error = |code: &str| {
+            json!({"type": "error", "sequence_number": 1, "code": code,
+                   "message": "blocked", "param": null})
+        };
+        let cases: Vec<(&str, Vec<Value>, Result<StopReason, &str>)> = vec![
+            (
+                "streamed refusal",
+                vec![
+                    refusal_delta("I can't "),
+                    refusal_delta("help."),
+                    json!({"type": "response.refusal.done", "sequence_number": 2, "item_id": "msg_1",
+                           "output_index": 0, "content_index": 0, "refusal": "I can't help."}),
+                    completed.clone(),
+                ],
+                Ok(refusal(None, Some("I can't help."))),
+            ),
+            (
+                "refusal content part only",
+                vec![refusal_message.clone(), completed.clone()],
+                Ok(refusal(None, Some("I can't help with that."))),
+            ),
+            (
+                "refusal outranks a tool call",
+                vec![
+                    tool_call_added.clone(),
+                    tool_call_done.clone(),
+                    refusal_message,
+                    completed.clone(),
+                ],
+                Ok(refusal(None, Some("I can't help with that."))),
+            ),
+            (
+                "incomplete content_filter",
+                vec![incomplete("content_filter")],
+                Ok(refusal(Some("content_filter"), None)),
+            ),
+            (
+                "incomplete Gemini SAFETY via a compatible gateway",
+                vec![incomplete("SAFETY")],
+                Ok(refusal(Some("SAFETY"), None)),
+            ),
+            (
+                "incomplete max_output_tokens",
+                vec![incomplete("max_output_tokens")],
+                Ok(StopReason::MaxTokens),
+            ),
+            (
+                "failed bio_policy",
+                vec![failed("bio_policy")],
+                Ok(refusal(Some("bio_policy"), Some("blocked"))),
+            ),
+            (
+                "failed image_content_policy_violation",
+                vec![failed("image_content_policy_violation")],
+                Ok(refusal(
+                    Some("image_content_policy_violation"),
+                    Some("blocked"),
+                )),
+            ),
+            (
+                "error frame content_filter",
+                vec![error("content_filter")],
+                Ok(refusal(Some("content_filter"), Some("blocked"))),
+            ),
+            (
+                "completed text",
+                vec![text, completed.clone()],
+                Ok(StopReason::EndTurn),
+            ),
+            (
+                "completed tool call",
+                vec![tool_call_added, tool_call_done, completed],
+                Ok(StopReason::ToolUse),
+            ),
+            (
+                "failed server_error",
+                vec![failed("server_error")],
+                Err("blocked"),
+            ),
+            (
+                "error frame server_error",
+                vec![error("server_error")],
+                Err("blocked"),
+            ),
+        ];
+
+        let request = sample_request(ApiKind::OpenAiResponses, ProviderKind::OpenAi);
+        for (name, events, expected) in cases {
+            let mut decoder = ResponsesStreamDecoder::new(&request, true);
+            let decoded = events
+                .into_iter()
+                .map(|event| decoder.decode(serde_json::from_value(event).expect(name)))
+                .collect::<anyhow::Result<Vec<_>>>()
+                .map(|batches| batches.concat());
+            match expected {
+                Ok(stop) => {
+                    let decoded = decoded.expect(name);
+                    let ends = decoded
+                        .iter()
+                        .filter_map(|event| match event {
+                            StreamEvent::MessageEnd { stop_reason, .. } => Some(stop_reason),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(ends, [&stop], "{name}");
+                    assert!(
+                        !decoded.iter().any(|event| matches!(
+                            event,
+                            StreamEvent::TextDelta { delta, .. } if delta.contains("can't")
+                        )),
+                        "{name}: refusal text leaked as assistant text"
+                    );
+                }
+                Err(fragment) => {
+                    let error = decoded.expect_err(name);
+                    assert!(error.to_string().contains(fragment), "{name}: {error}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn responses_response_maps_refusals() {
+        let request = sample_request(ApiKind::OpenAiResponses, ProviderKind::OpenAi);
+        let refusal = |category: Option<&str>, explanation: Option<&str>| {
+            StopReason::Refusal(Refusal {
+                category: category.map(str::to_owned),
+                explanation: explanation.map(str::to_owned),
+            })
+        };
+        let cases = [
+            (
+                "refusal content part",
+                json!({"id": "resp_1", "output": [{"type": "message", "id": "msg_1", "role": "assistant",
+                       "content": [{"type": "refusal", "refusal": "No."}]}]}),
+                refusal(None, Some("No.")),
+            ),
+            (
+                "incomplete content_filter",
+                json!({"id": "resp_1", "output": [], "incomplete_details": {"reason": "content_filter"}}),
+                refusal(Some("content_filter"), None),
+            ),
+            (
+                "policy error",
+                json!({"id": "resp_1", "output": [], "error": {"code": "cyber_policy", "message": "Blocked."}}),
+                refusal(Some("cyber_policy"), Some("Blocked.")),
+            ),
+            (
+                "non-policy error",
+                json!({"id": "resp_1", "output": [], "error": {"code": "server_error", "message": "oops"}}),
+                StopReason::EndTurn,
+            ),
+            (
+                "max output tokens",
+                json!({"id": "resp_1", "output": [], "incomplete_details": {"reason": "max_output_tokens"}}),
+                StopReason::MaxTokens,
+            ),
+        ];
+        for (name, response, expected) in cases {
+            let events = decode_responses_response(&request, &response).expect(name);
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    StreamEvent::MessageEnd { stop_reason, .. } if *stop_reason == expected
+                )),
+                "{name}: {events:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn chat_stop_reason_maps_refusals() {
+        let refusal = |category: Option<&str>, explanation: Option<&str>| {
+            StopReason::Refusal(Refusal {
+                category: category.map(str::to_owned),
+                explanation: explanation.map(str::to_owned),
+            })
+        };
+        let cases = [
+            (
+                "content_filter",
+                json!({"finish_reason": "content_filter"}),
+                refusal(Some("content_filter"), None),
+            ),
+            (
+                "OpenRouter native Gemini SAFETY",
+                json!({"finish_reason": "content_filter", "native_finish_reason": "SAFETY"}),
+                refusal(Some("SAFETY"), None),
+            ),
+            (
+                "message.refusal text",
+                json!({"finish_reason": "stop", "message": {"refusal": "No."}}),
+                refusal(None, Some("No.")),
+            ),
+            (
+                "refusal outranks tool calls",
+                json!({"finish_reason": "tool_calls", "message": {"refusal": "No."}}),
+                refusal(None, Some("No.")),
+            ),
+            (
+                "empty refusal text",
+                json!({"finish_reason": "stop", "message": {"refusal": ""}}),
+                StopReason::EndTurn,
+            ),
+            (
+                "tool calls",
+                json!({"finish_reason": "tool_calls"}),
+                StopReason::ToolUse,
+            ),
+            (
+                "length",
+                json!({"finish_reason": "length"}),
+                StopReason::MaxTokens,
+            ),
+            ("missing", json!({}), StopReason::EndTurn),
+        ];
+        for (name, choice, expected) in cases {
+            assert_eq!(decode_chat_stop_reason(&choice), expected, "{name}");
+        }
     }
 
     fn sample_request(api_kind: ApiKind, provider_kind: ProviderKind) -> ProviderRequest {

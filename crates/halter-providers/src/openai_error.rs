@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use async_openai::error::{ApiError, OpenAIError};
-use halter_protocol::ProviderErrorKind;
+use halter_protocol::{ProviderErrorKind, Refusal};
 use serde_json::Value;
 
 const RATE_LIMIT_CODE: &str = "rate_limit_exceeded";
@@ -24,6 +24,10 @@ pub(crate) const SYNTHETIC_SERVER_ERROR_CODE: &str = "transport.server_error";
 /// dying on the first transient upstream blip. Bounded retries (5 attempts /
 /// 60s) cap the cost when the underlying error is permanent.
 pub(crate) const UPSTREAM_PROVIDER_ERROR_CODE: &str = "transport.upstream_provider_error";
+/// Code stamped on OpenRouter's moderation rejection (HTTP 403 whose
+/// `metadata` carries `reasons` and `flagged_input`); its numeric `code` is
+/// otherwise dropped, leaving nothing to classify it by.
+const OPENROUTER_MODERATION_CODE: &str = "moderation";
 
 /// Whether a transport/stream failure should be retried. Retryable variants
 /// optionally carry a backoff hint extracted from the upstream response
@@ -170,6 +174,46 @@ fn api_error_tags(error: &ApiError) -> impl Iterator<Item = &str> {
         .flatten()
 }
 
+/// Whether a finish reason, `incomplete_details.reason`, or error code names
+/// a safety or policy block. Covers OpenAI's `content_filter` and policy
+/// error codes (`bio_policy`, `*_policy_violation`), and the Gemini finish
+/// reasons OpenAI-compatible gateways pass through raw or lowercased, and
+/// the code stamped on OpenRouter moderation errors.
+/// Case-insensitive; the caller keeps the original spelling as the category.
+pub(crate) fn is_refusal_reason(reason: &str) -> bool {
+    let reason = reason.to_ascii_lowercase();
+    matches!(
+        reason.as_str(),
+        "content_filter"
+            | OPENROUTER_MODERATION_CODE
+            | "refusal"
+            | "safety"
+            | "recitation"
+            | "blocklist"
+            | "prohibited_content"
+            | "spii"
+            | "image_safety"
+            | "image_prohibited_content"
+            | "image_recitation"
+            | "model_armor"
+    ) || reason.ends_with("_policy")
+        || reason.contains("policy_violation")
+}
+
+/// The refusal an API error reports, when its code or type names a policy
+/// block (`content_policy_violation`, `bio_policy`, OpenRouter moderation)
+/// rather than a failure. The tag is the category; the message explains it.
+pub(crate) fn api_error_refusal(error: &OpenAIError) -> Option<Refusal> {
+    let OpenAIError::ApiError(api_error) = error else {
+        return None;
+    };
+    let category = api_error_tags(api_error).find(|tag| is_refusal_reason(tag))?;
+    Some(Refusal {
+        category: Some(category.to_owned()),
+        explanation: Some(api_error.message.clone()),
+    })
+}
+
 pub(crate) fn parse_openai_http_error(body: &[u8]) -> Option<ApiError> {
     let value = serde_json::from_slice::<Value>(body).ok()?;
     parse_openai_error_value(&value)
@@ -263,7 +307,13 @@ fn parse_api_error_object(value: &Value) -> Option<ApiError> {
         .get("code")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned)
-        .or_else(|| is_upstream_wrapper.then(|| UPSTREAM_PROVIDER_ERROR_CODE.to_owned()));
+        .or_else(|| is_upstream_wrapper.then(|| UPSTREAM_PROVIDER_ERROR_CODE.to_owned()))
+        .or_else(|| {
+            value
+                .pointer("/metadata/reasons")
+                .is_some()
+                .then(|| OPENROUTER_MODERATION_CODE.to_owned())
+        });
 
     Some(ApiError {
         message: composed_message,
@@ -553,6 +603,86 @@ mod tests {
                 "{label}"
             );
         }
+    }
+
+    #[test]
+    fn is_refusal_reason_recognizes_policy_codes_only() {
+        let cases = [
+            ("content_filter", true),
+            ("SAFETY", true),
+            ("prohibited_content", true),
+            ("moderation", true),
+            ("bio_policy", true),
+            ("image_content_policy_violation", true),
+            ("content_policy_violation", true),
+            ("invalid_prompt", false),
+            ("max_output_tokens", false),
+            ("server_error", false),
+            ("stop", false),
+            ("", false),
+        ];
+        for (reason, want) in cases {
+            assert_eq!(is_refusal_reason(reason), want, "{reason}");
+        }
+    }
+
+    #[test]
+    fn api_error_refusal_reads_code_then_type() {
+        let refusal = |category: &str| {
+            Some(Refusal {
+                category: Some(category.to_owned()),
+                explanation: Some("blocked".to_owned()),
+            })
+        };
+        let cases = [
+            (
+                "policy code",
+                api_error(
+                    Some("content_policy_violation"),
+                    Some("invalid_request_error"),
+                    "blocked",
+                ),
+                refusal("content_policy_violation"),
+            ),
+            (
+                "policy type",
+                api_error(None, Some("content_filter"), "blocked"),
+                refusal("content_filter"),
+            ),
+            (
+                "ordinary error",
+                api_error(
+                    Some("invalid_value"),
+                    Some("invalid_request_error"),
+                    "blocked",
+                ),
+                None,
+            ),
+        ];
+        for (name, error, want) in cases {
+            assert_eq!(
+                api_error_refusal(&OpenAIError::ApiError(error)),
+                want,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            api_error_refusal(&OpenAIError::InvalidArgument("x".to_owned())),
+            None
+        );
+    }
+
+    #[test]
+    fn openrouter_moderation_body_parses_as_moderation() {
+        let body = json!({"error": {
+            "code": 403,
+            "message": "Your input was flagged.",
+            "metadata": {"reasons": ["violence"], "flagged_input": "...", "provider_name": "OpenAI"}
+        }})
+        .to_string();
+        let error = parse_openai_http_error(body.as_bytes()).expect("parsed");
+        assert_eq!(error.code.as_deref(), Some(OPENROUTER_MODERATION_CODE));
+        assert!(api_error_refusal(&OpenAIError::ApiError(error)).is_some());
     }
 
     #[test]

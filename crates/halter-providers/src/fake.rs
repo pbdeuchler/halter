@@ -5,7 +5,7 @@ use futures::stream::{self, BoxStream, StreamExt};
 use halter_protocol::{
     BlockId, Message, MessageId, ProviderCapabilities, ProviderCompactionRequest,
     ProviderCompactionResponse, ProviderCompactionStrategy, ProviderError, ProviderRequest,
-    StopReason, StreamEvent, Usage,
+    Refusal, StopReason, StreamEvent, Usage,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -16,13 +16,12 @@ use crate::Provider;
 /// Deterministic local provider used for tests and offline SDK exercises.
 pub struct FakeProvider {
     prefix: String,
+    refusal: Option<Refusal>,
 }
 
 impl Default for FakeProvider {
     fn default() -> Self {
-        Self {
-            prefix: "fake>".to_owned(),
-        }
+        Self::with_prefix("fake>")
     }
 }
 
@@ -32,6 +31,17 @@ impl FakeProvider {
     pub fn with_prefix(prefix: impl Into<String>) -> Self {
         Self {
             prefix: prefix.into(),
+            refusal: None,
+        }
+    }
+
+    /// End every reply with [`StopReason::Refusal`] carrying `refusal`, after
+    /// streaming the usual text as the partial output a refusal can follow.
+    #[must_use]
+    pub fn refusing(self, refusal: Refusal) -> Self {
+        Self {
+            refusal: Some(refusal),
+            ..self
         }
     }
 
@@ -91,7 +101,10 @@ impl Provider for FakeProvider {
             }),
             Ok(StreamEvent::MessageEnd {
                 id: message_id,
-                stop_reason: StopReason::EndTurn,
+                stop_reason: self
+                    .refusal
+                    .clone()
+                    .map_or(StopReason::EndTurn, StopReason::Refusal),
                 response_id: None,
             }),
         ];

@@ -213,12 +213,16 @@ fn keep_task_calls(mut reply: AssistantMessage) -> (AssistantMessage, Vec<ToolCa
 }
 
 /// The checkpoint reply's text, when it is a summary the model finished. A
-/// reply cut by `max_tokens`, refused (`Error`), or paused (`Interrupted`)
-/// still carries text, and checkpointing it would replace the window with a
-/// fragment. Its usage is already counted either way.
+/// reply cut by `max_tokens`, failed (`Error`), refused (`Refusal`), or paused
+/// (`Interrupted`) still carries text, and checkpointing it would replace the
+/// window with a fragment. Its usage is already counted either way.
 fn checkpoint_summary(reply: &AssistantMessage) -> anyhow::Result<String> {
-    if let Some(reason @ (StopReason::MaxTokens | StopReason::Error | StopReason::Interrupted)) =
-        reply.stop_reason
+    if let Some(
+        reason @ (StopReason::MaxTokens
+        | StopReason::Error
+        | StopReason::Refusal(_)
+        | StopReason::Interrupted),
+    ) = &reply.stop_reason
     {
         anyhow::bail!("failed to compact session: the checkpoint reply stopped early ({reason:?})");
     }
@@ -319,7 +323,7 @@ mod tests {
     }
 
     /// Only a finished, non-empty reply is a checkpoint. Kills dropping the
-    /// stop-reason guard (the three early stops pass), widening it to
+    /// stop-reason guard (the four early stops pass), widening it to
     /// `EndTurn` or `None` (the finished rows fail), and dropping the empty
     /// check (the blank row passes).
     #[test]
@@ -331,7 +335,7 @@ mod tests {
             &'static str,
             Result<&'static str, &'static str>,
         );
-        let cases: [Case; 7] = [
+        let cases: [Case; 8] = [
             ("end turn", Some(StopReason::EndTurn), "gist", Ok("gist")),
             ("tool use", Some(StopReason::ToolUse), "gist", Ok("gist")),
             ("unreported", None, "gist", Ok("gist")),
@@ -342,10 +346,19 @@ mod tests {
                 Err("stopped early (MaxTokens)"),
             ),
             (
-                "refusal",
+                "error",
                 Some(StopReason::Error),
-                "I can't",
+                "gi",
                 Err("stopped early (Error)"),
+            ),
+            (
+                "refusal",
+                Some(StopReason::Refusal(halter_protocol::Refusal {
+                    category: Some("cyber".to_owned()),
+                    explanation: None,
+                })),
+                "I can't",
+                Err("stopped early (Refusal(Refusal { category: Some(\"cyber\")"),
             ),
             (
                 "paused",

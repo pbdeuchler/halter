@@ -844,6 +844,8 @@ execution. Avoid calling it from a hook on its own active session.
 The lease and driver registry are process-local. Two processes writing the same
 session still surface `SessionCommitConflict` from `halter-session`.
 
+A provider refusal (`StopReason::Refusal`) ends the turn with `TurnFailed { refusal: Some(..), retryable: false, cancelled: false }`; `error` is the refusal's `Display` text. The refused reply's tool calls never run, even if they finished streaming. It is logged as `MessageRecorded` rather than as a transcript `MessageItem`, and the provider response chain is reset, so the next turn starts from the last valid transcript. Separately, a tool call still open when a stream ends is executed only when the stream said it finished (`EndTurn` or `ToolUse`); after `MaxTokens`, an error, an interruption, a refusal, or no `MessageEnd` at all it is dropped.
+
 A turn that never finished, because the process crashed or the turn task was aborted, stays open in `SessionState::open_turn`. The next writer (`resume` or the next turn) closes it with `TurnFailed { cancelled: true, retryable: false }` before logging anything else. Tool batches are checkpointed before they run and after their results. Any tool call still without a result when a turn is closed, whether interrupted or failed, gets an error result that says whether it had started (so it may have had side effects) or never ran.
 
 ### Misconfigured subagent depth or model routing

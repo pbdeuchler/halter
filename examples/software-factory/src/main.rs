@@ -4900,6 +4900,7 @@ mod tests {
                         error: "earlier failure".to_owned(),
                         cancelled: false,
                         retryable: true,
+                        refusal: None,
                     },
                     SessionEventPayload::InputRejected {
                         message_id: earlier_input.id.clone(),
@@ -5005,6 +5006,7 @@ mod tests {
                         error: "provider failed".to_owned(),
                         cancelled: false,
                         retryable: true,
+                        refusal: None,
                     },
                 ],
                 "provider failed",
@@ -5018,6 +5020,7 @@ mod tests {
                         error: "earlier failed".to_owned(),
                         cancelled: false,
                         retryable: true,
+                        refusal: None,
                     },
                     SessionEventPayload::InputDeferred {
                         message_id: input_id.clone(),
