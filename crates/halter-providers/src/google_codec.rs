@@ -148,6 +148,20 @@ pub(crate) fn encode_compaction_request(
 pub(crate) fn decode_compaction_response(
     response: &Value,
 ) -> anyhow::Result<ProviderCompactionResponse> {
+    let usage = response
+        .get("usageMetadata")
+        .map(decode_usage)
+        .unwrap_or_default();
+    if let Some(blocked) = prompt_block_reason(response) {
+        return Err(ProviderCompactionRejected {
+            reason: format!(
+                "failed to decode google compaction response: prompt blocked ({blocked})"
+            ),
+            text: String::new(),
+            usage,
+        }
+        .into());
+    }
     let candidate = response.pointer("/candidates/0");
     let finish_reason = candidate
         .and_then(|c| c.get("finishReason"))
@@ -163,10 +177,6 @@ pub(crate) fn decode_compaction_response(
                 .collect::<Vec<_>>()
                 .join("")
         })
-        .unwrap_or_default();
-    let usage = response
-        .get("usageMetadata")
-        .map(decode_usage)
         .unwrap_or_default();
 
     if finish_reason != Some("STOP") {
@@ -190,6 +200,22 @@ pub(crate) fn decode_compaction_response(
     Ok(ProviderCompactionResponse {
         output: vec![compacted_context_item(text)],
         usage,
+    })
+}
+
+fn prompt_block_reason(payload: &Value) -> Option<String> {
+    let reason = payload
+        .pointer("/promptFeedback/blockReason")
+        .and_then(Value::as_str)
+        .filter(|r| !r.is_empty() && *r != "BLOCK_REASON_UNSPECIFIED")?;
+    let detail = payload
+        .pointer("/promptFeedback/blockReasonMessage")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    Some(match detail {
+        Some(message) => format!("{reason}: {message}"),
+        None => reason.to_owned(),
     })
 }
 
@@ -622,6 +648,18 @@ impl GoogleStreamDecoder {
             return Ok(Vec::new());
         }
 
+        if let Some(blocked) = prompt_block_reason(event) {
+            self.finished = true;
+            return Ok(vec![StreamEvent::Error {
+                error: ProviderError::with_kind(
+                    format!(
+                        "failed to execute provider request: google prompt blocked ({blocked})"
+                    ),
+                    halter_protocol::ProviderErrorKind::Fatal,
+                ),
+            }]);
+        }
+
         let mut events = Vec::new();
         if self.message_id.is_none() {
             let response_id = event
@@ -656,30 +694,32 @@ impl GoogleStreamDecoder {
             if let Some(reason) = candidate
                 .get("finishReason")
                 .and_then(Value::as_str)
-                .filter(|r| !r.is_empty())
+                .filter(|r| !r.is_empty() && *r != "FINISH_REASON_UNSPECIFIED")
             {
-                events.extend(self.finalize(Some(reason)));
+                events.extend(self.finalize(reason));
             }
         }
 
         Ok(events)
     }
 
-    /// Flush any remaining open blocks and emit `MessageEnd` when the SSE
-    /// stream terminates. An empty stream (zero chunks before EOF) surfaces a
-    /// transient error so the resilience wrapper can retry.
+    /// Verify the SSE stream reached a protocol terminal before EOF. An empty
+    /// stream or a stream truncated before a candidate `finishReason` surfaces
+    /// a transient provider error rather than fabricating `EndTurn`.
     pub(crate) fn finish(&mut self) -> Vec<Result<StreamEvent, ProviderError>> {
         if self.finished {
             return Vec::new();
         }
-        if self.message_id.is_none() {
-            self.finished = true;
-            return vec![Err(ProviderError::with_kind(
-                "google stream ended before emitting any response chunks",
-                halter_protocol::ProviderErrorKind::Transient,
-            ))];
-        }
-        self.finalize(None).into_iter().map(Ok).collect()
+        self.finished = true;
+        let message = if self.message_id.is_none() {
+            "google stream ended before emitting any response chunks"
+        } else {
+            "google stream ended before receiving a terminal finishReason"
+        };
+        vec![Err(ProviderError::with_kind(
+            message,
+            halter_protocol::ProviderErrorKind::Transient,
+        ))]
     }
 
     fn decode_part(&mut self, part: &Value, events: &mut Vec<StreamEvent>) {
@@ -795,7 +835,7 @@ impl GoogleStreamDecoder {
         }
     }
 
-    fn finalize(&mut self, finish_reason: Option<&str>) -> Vec<StreamEvent> {
+    fn finalize(&mut self, finish_reason: &str) -> Vec<StreamEvent> {
         let mut events = Vec::new();
         self.close_active_block(&mut events);
         if let Some(usage) = self.last_usage.take() {
@@ -804,7 +844,7 @@ impl GoogleStreamDecoder {
         let message_id = self.message_id.clone().unwrap_or_default();
         events.push(StreamEvent::MessageEnd {
             id: message_id,
-            stop_reason: decode_stop_reason(finish_reason, self.saw_tool_call),
+            stop_reason: decode_stop_reason(Some(finish_reason), self.saw_tool_call),
             response_id: self.response_id.clone(),
         });
         self.finished = true;
@@ -1270,6 +1310,89 @@ mod tests {
             &tail[..],
             [Err(error)] if error.kind == ProviderErrorKind::Transient
         ));
+
+        // Partial stream truncated before a terminal finishReason must error
+        // rather than fabricating EndTurn.
+        let mut truncated_decoder = GoogleStreamDecoder::new(&req);
+        let chunk_events = truncated_decoder
+            .decode(&json!({
+                "candidates": [{
+                    "content": { "role": "model", "parts": [{ "text": "partial answer" }] },
+                    "finishReason": "FINISH_REASON_UNSPECIFIED"
+                }],
+                "responseId": "r-trunc"
+            }))
+            .expect("decode partial chunk");
+        assert!(
+            !chunk_events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::MessageEnd { .. }))
+        );
+        let eof_events = truncated_decoder.finish();
+        assert!(
+            matches!(
+                &eof_events[..],
+                [Err(error)]
+                    if error.kind == ProviderErrorKind::Transient
+                        && error.message.contains("finishReason")
+            ),
+            "truncated stream must fail with transient error: {eof_events:?}"
+        );
+        assert!(truncated_decoder.finish().is_empty());
+
+        // promptFeedback.blockReason must surface as a Fatal provider error
+        // without emitting MessageStart.
+        for (payload, needle) in [
+            (
+                json!({
+                    "promptFeedback": {
+                        "blockReason": "SAFETY",
+                        "blockReasonMessage": "Blocked by safety filter"
+                    }
+                }),
+                "SAFETY: Blocked by safety filter",
+            ),
+            (
+                json!({
+                    "promptFeedback": {
+                        "blockReason": "PROHIBITED_CONTENT"
+                    }
+                }),
+                "PROHIBITED_CONTENT",
+            ),
+        ] {
+            let mut blocked_decoder = GoogleStreamDecoder::new(&req);
+            let events = blocked_decoder.decode(&payload).expect("decode blocked");
+            assert!(
+                matches!(
+                    &events[..],
+                    [StreamEvent::Error { error }]
+                        if error.kind == ProviderErrorKind::Fatal
+                            && error.message.contains(needle)
+                ),
+                "payload={payload}: got {events:?}"
+            );
+            assert!(blocked_decoder.finish().is_empty());
+        }
+
+        // BLOCK_REASON_UNSPECIFIED is not a block.
+        let mut unblocked_decoder = GoogleStreamDecoder::new(&req);
+        let events = unblocked_decoder
+            .decode(&json!({
+                "promptFeedback": { "blockReason": "BLOCK_REASON_UNSPECIFIED" },
+                "candidates": [{
+                    "content": { "role": "model", "parts": [{ "text": "ok" }] },
+                    "finishReason": "STOP"
+                }]
+            }))
+            .expect("decode unblocked");
+        assert!(events.iter().any(|e| matches!(
+            e,
+            StreamEvent::MessageEnd {
+                stop_reason: StopReason::EndTurn,
+                ..
+            }
+        )));
     }
 
     #[test]
@@ -1329,6 +1452,20 @@ mod tests {
                 .downcast_ref::<ProviderCompactionRejected>()
                 .is_some()
         );
+
+        let blocked = decode_compaction_response(&json!({
+            "promptFeedback": {
+                "blockReason": "SAFETY",
+                "blockReasonMessage": "unsafe"
+            },
+            "usageMetadata": { "promptTokenCount": 12 }
+        }))
+        .expect_err("blocked compaction must fail");
+        let rejected = blocked
+            .downcast_ref::<ProviderCompactionRejected>()
+            .expect("compaction rejection");
+        assert!(rejected.reason.contains("SAFETY: unsafe"));
+        assert_eq!(rejected.usage.input_tokens, 12);
     }
 
     #[test]

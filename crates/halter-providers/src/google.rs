@@ -718,4 +718,98 @@ mod tests {
         assert_eq!(first.kind, ProviderErrorKind::Fatal);
         assert_eq!(attempts_400.load(Ordering::SeqCst), 1);
     }
+
+    #[tokio::test]
+    async fn google_provider_rejects_truncated_stream_and_blocked_prompt() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let fast_policy = ResiliencePolicy {
+            request_retry: crate::RetryPolicy {
+                max_attempts: 2,
+                base_backoff: Duration::from_millis(1),
+                max_backoff: Duration::from_millis(5),
+                deadline: Duration::from_secs(5),
+                jitter_pct: 0,
+            },
+            ..ResiliencePolicy::default()
+        };
+
+        // Case 1: partial text chunk followed by EOF with no finishReason must
+        // end in a provider error, never MessageEnd.
+        let truncated_sse = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"halfway\"}]}}],\"responseId\":\"r-trunc\"}\n\n";
+        let truncated_resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{truncated_sse}",
+            truncated_sse.len()
+        );
+        let captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let origin = spawn_server(truncated_resp, captured).await;
+        let provider = GoogleProvider::new_with_headers_and_resilience(
+            "secret",
+            origin,
+            &[],
+            None,
+            GoogleOptions::default(),
+            fast_policy,
+            Arc::new(crate::DefaultProviderErrorClassifier),
+        )
+        .unwrap();
+        let items: Vec<_> = provider
+            .stream(sample_request(), CancellationToken::new())
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert!(
+            !items
+                .iter()
+                .any(|item| matches!(item, Ok(StreamEvent::MessageEnd { .. }))),
+            "truncated stream must not emit MessageEnd: {items:?}"
+        );
+        let last_err = items
+            .last()
+            .expect("terminal item")
+            .as_ref()
+            .expect_err("truncated stream must end in error");
+        assert_eq!(last_err.kind, ProviderErrorKind::Transient);
+        assert!(last_err.message.contains("finishReason"));
+
+        // Case 2: promptFeedback.blockReason surfaces as Fatal without retrying.
+        let blocked_sse = "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\",\"blockReasonMessage\":\"blocked\"}}\n\n";
+        let blocked_resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{blocked_sse}",
+            blocked_sse.len()
+        );
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts_clone = attempts.clone();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_http_request(&mut socket).await.unwrap();
+            attempts_clone.fetch_add(1, Ordering::SeqCst);
+            socket.write_all(blocked_resp.as_bytes()).await.unwrap();
+        });
+        let provider = GoogleProvider::new_with_headers_and_resilience(
+            "secret",
+            format!("http://{addr}"),
+            &[],
+            None,
+            GoogleOptions::default(),
+            fast_policy,
+            Arc::new(crate::DefaultProviderErrorClassifier),
+        )
+        .unwrap();
+        let items: Vec<_> = provider
+            .stream(sample_request(), CancellationToken::new())
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            &items[..],
+            [Err(err)] if err.kind == ProviderErrorKind::Fatal && err.message.contains("SAFETY")
+        ));
+    }
 }
