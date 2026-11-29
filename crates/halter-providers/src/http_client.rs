@@ -265,7 +265,9 @@ fn request_headers(
 /// sensitive so reqwest/http redact them (matches the `Authorization`
 /// treatment in `responses_transport`).
 fn is_sensitive_header(name: &HeaderName) -> bool {
-    name == reqwest::header::AUTHORIZATION || name.as_str() == "x-api-key"
+    name == reqwest::header::AUTHORIZATION
+        || name.as_str() == "x-api-key"
+        || name.as_str() == "x-goog-api-key"
 }
 
 fn http_status_error(
@@ -332,6 +334,7 @@ fn response_error_detail(body: &str) -> (String, Option<String>) {
     };
     let error_type = value
         .pointer("/error/type")
+        .or_else(|| value.pointer("/error/status"))
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
     let message = value
@@ -413,6 +416,7 @@ mod tests {
             "test",
             vec![
                 ("x-api-key".to_owned(), "secret".to_owned()),
+                ("x-goog-api-key".to_owned(), "goog-secret".to_owned()),
                 ("Authorization".to_owned(), "Bearer secret".to_owned()),
                 ("X-Trace-Id".to_owned(), "trace-1".to_owned()),
             ],
@@ -426,6 +430,12 @@ mod tests {
             Some("application/json")
         );
         assert!(headers.get("x-api-key").expect("x-api-key").is_sensitive());
+        assert!(
+            headers
+                .get("x-goog-api-key")
+                .expect("x-goog-api-key")
+                .is_sensitive()
+        );
         assert!(
             headers
                 .get(reqwest::header::AUTHORIZATION)
@@ -458,6 +468,11 @@ mod tests {
                 r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
                 "Overloaded",
                 Some("overloaded_error"),
+            ),
+            (
+                r#"{"error":{"code":429,"message":"Quota exceeded","status":"RESOURCE_EXHAUSTED"}}"#,
+                "Quota exceeded",
+                Some("RESOURCE_EXHAUSTED"),
             ),
             (r#"{"message":"top level"}"#, "top level", None),
             ("not json at all", "not json at all", None),

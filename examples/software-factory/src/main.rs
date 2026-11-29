@@ -1086,6 +1086,7 @@ fn default_factory_config() -> HarnessConfig {
             openai: Some(ProviderConfig::default()),
             anthropic: None,
             openrouter: Some(ProviderConfig::default()),
+            google: None,
         },
         models: ModelsConfig {
             default: Some(ModelSlot::Inline(default_session_model_config(

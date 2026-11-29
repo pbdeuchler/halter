@@ -26,7 +26,7 @@
 //!   checked separately: it may only move forward, within the 20-block
 //!   lookback Anthropic uses to find the previous cache entry.
 use crate::{
-    anthropic_codec,
+    anthropic_codec, google_codec,
     openai_codec::{
         self, ResponsesInstructionMode,
         ResponsesInstructionMode::{DeveloperMessage as Dev, TopLevelRequired as Top},
@@ -105,6 +105,7 @@ fn segment(text: &str, kind: PromptSegmentKind) -> PromptSegment {
 fn request(api_kind: ApiKind, messages: Vec<Message>, sections: bool) -> ProviderRequest {
     let provider_kind = match api_kind {
         ApiKind::AnthropicMessages => ProviderKind::Anthropic,
+        ApiKind::GoogleGenerateContent => ProviderKind::Google,
         _ => ProviderKind::OpenAi,
     };
     let ordered_segments = vec![
@@ -343,6 +344,31 @@ fn assert_wire_valid(api_kind: ApiKind, body: &Value) {
                 }
             }
         }
+        ApiKind::GoogleGenerateContent => {
+            let contents = body["contents"].as_array().expect("contents");
+            for (index, content) in contents.iter().enumerate() {
+                assert!(
+                    matches!(content["role"].as_str(), Some("user" | "model")),
+                    "{content}"
+                );
+                let calls = content["parts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|part| part.get("functionCall").is_some())
+                    .count();
+                if calls > 0 {
+                    let next = &contents[index + 1]["parts"];
+                    let results = next.as_array().expect("results").iter();
+                    assert!(
+                        results
+                            .take(calls)
+                            .all(|part| part.get("functionResponse").is_some()),
+                        "functionCall must be answered first in the next content: {next}"
+                    );
+                }
+            }
+        }
         ApiKind::Fake => {}
     }
 }
@@ -370,17 +396,21 @@ fn encode(api_kind: ApiKind, request: &ProviderRequest, mode: ResponsesInstructi
         ApiKind::OpenAiChat => {
             openai_codec::encode_chat_request(request, false).expect("encode chat")
         }
+        ApiKind::GoogleGenerateContent => {
+            google_codec::encode_request(request, None).expect("encode google")
+        }
         ApiKind::Fake => unreachable!("the fake provider has no wire format"),
     }
 }
 
 /// Every dialect and encoder configuration the property covers.
-const CONFIGS: [(ApiKind, bool, ResponsesInstructionMode); 5] = [
+const CONFIGS: [(ApiKind, bool, ResponsesInstructionMode); 6] = [
     (ApiKind::AnthropicMessages, false, Dev),
     (ApiKind::AnthropicMessages, true, Dev),
     (ApiKind::OpenAiResponses, true, Dev),
     (ApiKind::OpenAiResponses, true, Top),
     (ApiKind::OpenAiChat, true, Dev),
+    (ApiKind::GoogleGenerateContent, true, Dev),
 ];
 
 fn check_append(base: &[Message], appended: &[Message]) {
@@ -401,17 +431,17 @@ fn check_append(base: &[Message], appended: &[Message]) {
         );
         assert_wire_valid(api_kind, &after);
         let context = format!("{api_kind:?} sections={sections} {mode:?}");
-        for key in ["system", "instructions", "tools"] {
+        for key in ["system", "systemInstruction", "instructions", "tools"] {
             assert_eq!(
                 before.get(key),
                 after.get(key),
                 "{context}: `{key}` changed"
             );
         }
-        let list = if api_kind == ApiKind::OpenAiResponses {
-            "input"
-        } else {
-            "messages"
+        let list = match api_kind {
+            ApiKind::OpenAiResponses => "input",
+            ApiKind::GoogleGenerateContent => "contents",
+            _ => "messages",
         };
         let (before_items, after_items) = (
             without_cache_control(&before[list]),

@@ -2044,6 +2044,11 @@ mod tests {
                 Arc::new(crate::OpenRouterProvider::new("key", "http://127.0.0.1:9").unwrap()),
                 Some(ResiliencePolicy::default()),
             ),
+            (
+                "google",
+                Arc::new(crate::GoogleProvider::new("key", "http://127.0.0.1:9").unwrap()),
+                Some(ResiliencePolicy::default()),
+            ),
             ("fake", Arc::new(crate::FakeProvider::default()), None),
         ];
         for (name, provider, want) in providers {
