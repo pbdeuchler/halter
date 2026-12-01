@@ -314,10 +314,7 @@ fn panel_services(
     snapshot: &Arc<ResourceSnapshot>,
     read_only_tools: Option<&[String]>,
 ) -> Arc<RuntimeServices> {
-    let tools = match read_only_tools {
-        Some(allowed) => Arc::new(parent.tools.clone_filtered(allowed)),
-        None => Arc::new(parent.tools.clone_filtered(&[])),
-    };
+    let tools = Arc::new(parent.tools.clone_filtered(read_only_tools));
     Arc::new(RuntimeServices {
         resources: Arc::new(ResourceHandle::new(
             snapshot.as_ref().clone(),
@@ -522,6 +519,16 @@ mod tests {
                 "{dropped} mutates and must be excluded"
             );
         }
+    }
+
+    #[test]
+    fn read_only_tool_filter_can_select_no_tools() {
+        let tools = ToolRuntime::new();
+        register_builtin_tools(&tools, &["write".to_owned()]);
+
+        let names = read_only_tool_names(&tools);
+        assert!(names.is_empty());
+        assert!(tools.clone_filtered(Some(&names)).specs().is_empty());
     }
 
     #[tokio::test]

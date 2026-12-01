@@ -229,19 +229,23 @@ impl ToolRuntime {
             .map(|tool| tool.spec().concurrency)
     }
 
-    /// Clone a runtime containing only allowed tools.
+    /// Clone a runtime containing the selected tools.
     ///
-    /// An empty allowlist means all registered tools are retained.
+    /// `None` retains every registered tool. `Some` is an exact allowlist, so
+    /// `Some(&[])` retains none.
     #[must_use]
-    pub fn clone_filtered(&self, allowed: &[String]) -> Self {
-        let allow_all = allowed.is_empty();
-        let allowed = allowed.iter().collect::<std::collections::HashSet<_>>();
+    pub fn clone_filtered(&self, allowed: Option<&[String]>) -> Self {
+        let allowed = allowed.map(|names| names.iter().collect::<std::collections::HashSet<_>>());
         let tools = self
             .tools
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
-            .filter(|(name, _)| allow_all || allowed.contains(name))
+            .filter(|(name, _)| {
+                allowed
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains(name))
+            })
             .map(|(name, tool)| (name.clone(), tool.clone()))
             .collect();
         Self {
@@ -269,5 +273,33 @@ impl ToolRuntime {
 
         debug!(session_id = %context.session_id, tool_name = name, "dispatching tool execution");
         tool.execute(context, input).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ReadTool, WriteTool};
+
+    fn tool_names(runtime: &ToolRuntime) -> Vec<String> {
+        runtime
+            .specs()
+            .into_iter()
+            .map(|spec| spec.name.0)
+            .collect()
+    }
+
+    #[test]
+    fn clone_filtered_distinguishes_all_none_and_an_exact_subset() {
+        let runtime = ToolRuntime::new();
+        runtime.register(Arc::new(ReadTool));
+        runtime.register(Arc::new(WriteTool));
+
+        assert_eq!(tool_names(&runtime.clone_filtered(None)), ["read", "write"]);
+        assert!(runtime.clone_filtered(Some(&[])).specs().is_empty());
+        assert_eq!(
+            tool_names(&runtime.clone_filtered(Some(&["read".to_owned()]))),
+            ["read"]
+        );
     }
 }

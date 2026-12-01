@@ -889,7 +889,9 @@ async fn run_agent(
     cancel: CancellationToken,
 ) -> anyhow::Result<HandlerExecution> {
     let resources = sess.services().resources.snapshot();
-    let tools = Arc::new(sess.services().tools.clone_filtered(&config.allowed_tools));
+    // Hook files historically treat an omitted or empty list as unrestricted.
+    let allowed = (!config.allowed_tools.is_empty()).then_some(config.allowed_tools.as_slice());
+    let tools = Arc::new(sess.services().tools.clone_filtered(allowed));
     let services = Arc::new(RuntimeServices {
         resources: Arc::new(ResourceHandle::new(
             resources.as_ref().clone(),
