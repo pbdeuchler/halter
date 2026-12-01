@@ -10,6 +10,7 @@ use anyhow::Context;
 use chrono::Utc;
 use halter_protocol::{PendingEvent, SessionBlueprint, SessionEvent, SessionId};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
 use crate::trace_format::{RootTraceHeader, SubagentTraceHeader};
@@ -277,15 +278,25 @@ impl TraceRecorder {
     }
 }
 
-/// Replaces every byte that is not safe for an unquoted filename with `_`.
-/// Path separators, control bytes, and drive letters all collapse to `_`,
-/// which means the recorder cannot be tricked into writing outside `dir`
-/// regardless of how a session id was constructed by upstream callers.
+/// Returns a bounded, idempotent path component for an opaque session id.
+/// Short ids that already use the safe alphabet stay readable. Any unsafe or
+/// oversized id gets a readable prefix plus its SHA-256 digest, so distinct ids
+/// do not collapse merely because their unsafe characters sanitize alike.
 pub(crate) fn sanitize_session_id(id: &str) -> String {
-    if id.is_empty() {
-        return "_".to_owned();
+    const MAX_COMPONENT_LEN: usize = 96;
+    const HASHED_PREFIX_LEN: usize = 31;
+
+    let safe = !id.is_empty()
+        && id.len() <= MAX_COMPONENT_LEN
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+    if safe {
+        return id.to_owned();
     }
-    id.chars()
+
+    let prefix: String = id
+        .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
                 c
@@ -293,7 +304,10 @@ pub(crate) fn sanitize_session_id(id: &str) -> String {
                 '_'
             }
         })
-        .collect()
+        .take(HASHED_PREFIX_LEN)
+        .collect();
+    let prefix = if prefix.is_empty() { "_" } else { &prefix };
+    format!("{prefix}-{:x}", Sha256::digest(id.as_bytes()))
 }
 
 #[cfg(test)]
@@ -304,6 +318,7 @@ mod tests {
         Delivery, ModelId, PendingEvent, Revision, SessionBlueprint, SessionEventPayload,
         SessionId, SubagentEventForwarding,
     };
+    use proptest::prelude::*;
     use tempfile::tempdir;
 
     use super::*;
@@ -651,5 +666,62 @@ mod tests {
             "filename leaked path traversal: {name}"
         );
         assert!(name.ends_with(".txt"));
+    }
+
+    #[test]
+    fn differently_unsafe_session_ids_get_distinct_trace_files() {
+        let temp = tempdir().expect("tempdir");
+        let recorder = TraceRecorder::open(temp.path().to_path_buf()).expect("recorder");
+        let first = SessionId::from("session/a");
+        let second = SessionId::from("session?a");
+
+        for session_id in [&first, &second] {
+            recorder
+                .open_session(session_id, None, &blueprint(session_id))
+                .expect("open session");
+            recorder.close_session(session_id);
+        }
+
+        let entries: Vec<_> = std::fs::read_dir(temp.path())
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").path())
+            .collect();
+        assert_eq!(entries.len(), 2);
+        let traces: Vec<_> = entries
+            .iter()
+            .map(|path| std::fs::read_to_string(path).expect("trace"))
+            .collect();
+        assert!(traces.iter().any(|trace| trace.contains("session/a")));
+        assert!(traces.iter().any(|trace| trace.contains("session?a")));
+    }
+
+    proptest! {
+        #[test]
+        fn sanitized_components_are_bounded_safe_and_idempotent(id in any::<String>()) {
+            let component = sanitize_session_id(&id);
+            prop_assert!(!component.is_empty());
+            prop_assert!(component.len() <= 96);
+            prop_assert!(
+                component
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            );
+            prop_assert_eq!(sanitize_session_id(&component), component);
+        }
+
+        #[test]
+        fn short_safe_ids_remain_readable(id in "[A-Za-z0-9_-]{1,96}") {
+            prop_assert_eq!(sanitize_session_id(&id), id);
+        }
+
+        #[test]
+        fn unsafe_characters_do_not_collapse_distinct_ids(
+            prefix in "[A-Za-z0-9_-]{0,24}",
+            pair in prop::sample::select(vec![('/', '?'), ('.', ':'), ('\\', '*'), ('é', '中')]),
+        ) {
+            let left = format!("{prefix}{}tail", pair.0);
+            let right = format!("{prefix}{}tail", pair.1);
+            prop_assert_ne!(sanitize_session_id(&left), sanitize_session_id(&right));
+        }
     }
 }
