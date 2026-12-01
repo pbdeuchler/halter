@@ -20,7 +20,9 @@ use crate::merge::{HookDecision, HookOutput, HookSpecificOutput, PermissionDecis
 pub type HookCallbackFuture = BoxFuture<'static, anyhow::Result<HookResponse>>;
 /// Shared callback used by SDK-registered hooks.
 pub type HookCallback = Arc<dyn Fn(HookInput) -> HookCallbackFuture + Send + Sync>;
-/// Factory for hooks that need a fresh callback instance per dispatch.
+/// Factory for hooks that need session-local callback state. The runtime
+/// invokes it once when it instantiates a live session's hook registry, then
+/// reuses that callback for every matching dispatch in the session.
 pub type HookFunctionFactory = Arc<dyn Fn() -> HookCallback + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -216,9 +218,9 @@ impl IntoHookResponse for anyhow::Result<HookResponse> {
 #[derive(Clone)]
 /// Executable SDK hook backend.
 pub enum HookKind {
-    /// Reuse the same callback for every matching hook dispatch.
+    /// Reuse the same callback across sessions and matching dispatches.
     Callback(HookCallback),
-    /// Build a callback per dispatch.
+    /// Build one callback for each instantiated session hook registry.
     Function(HookFunctionFactory),
 }
 
@@ -258,7 +260,8 @@ pub struct Hook {
 }
 
 impl Hook {
-    /// Create a callback hook for an event.
+    /// Create a callback hook for an event. The same callback instance is
+    /// shared across sessions and matching dispatches.
     #[must_use]
     pub fn callback<F, Fut, R>(event: HookEventName, callback: F) -> Self
     where
@@ -280,7 +283,11 @@ impl Hook {
         }
     }
 
-    /// Create a hook that builds its callback per dispatch.
+    /// Create a hook with session-local callback state.
+    ///
+    /// The factory runs once when a session's hook registry is instantiated;
+    /// that callback is reused across the session's matching dispatches. Use
+    /// [`Hook::callback`] when callback state should be shared across sessions.
     #[must_use]
     pub fn function<Factory, F, Fut, R>(event: HookEventName, factory: Factory) -> Self
     where
