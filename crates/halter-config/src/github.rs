@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::Context;
 use flate2::read::GzDecoder;
-use futures::future::try_join_all;
+use futures::{Stream, StreamExt, future::try_join_all};
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
 use serde_json::Value;
 
@@ -20,6 +20,22 @@ const GITHUB_HOST: &str = "github.com";
 const GITHUB_API: &str = "https://api.github.com/repos";
 const CODEX_MARKETPLACE_MANIFEST: &str = ".agents/plugins/marketplace.json";
 const CLAUDE_MARKETPLACE_MANIFEST: &str = ".claude-plugin/marketplace.json";
+const MAX_TARBALL_BYTES: usize = 64 * 1024 * 1024;
+const ARCHIVE_LIMITS: ArchiveLimits = ArchiveLimits {
+    stream_bytes: 512 * 1024 * 1024,
+    entries: 50_000,
+    file_bytes: 16 * 1024 * 1024,
+    total_file_bytes: 256 * 1024 * 1024,
+};
+
+#[derive(Debug, Clone, Copy)]
+struct ArchiveLimits {
+    /// Total bytes the gzip decoder may yield, including tar metadata.
+    stream_bytes: usize,
+    entries: usize,
+    file_bytes: usize,
+    total_file_bytes: usize,
+}
 
 /// Which plugins to take from a marketplace.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -139,11 +155,33 @@ impl Default for GithubFetcher {
     }
 }
 
+async fn collect_bounded<S, B, E>(stream: S, limit: usize) -> anyhow::Result<Vec<u8>>
+where
+    S: Stream<Item = Result<B, E>>,
+    B: AsRef<[u8]>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    futures::pin_mut!(stream);
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(anyhow::Error::new)?;
+        let next_len = body
+            .len()
+            .checked_add(chunk.as_ref().len())
+            .ok_or_else(|| anyhow::anyhow!("GitHub tarball download size overflow"))?;
+        if next_len > limit {
+            anyhow::bail!("GitHub tarball exceeds the {limit}-byte download limit");
+        }
+        body.extend_from_slice(chunk.as_ref());
+    }
+    Ok(body)
+}
+
 impl GithubFetcher {
     /// Create a fetcher using `GITHUB_TOKEN` or `GH_TOKEN` when either exists.
     ///
-    /// The default client bounds connecting and each read, not the whole
-    /// download, so a stalled GitHub cannot hang loading; cancel a load by
+    /// The default client bounds connecting and each read, while the loader
+    /// bounds the whole download and expanded archive. Cancel a load by
     /// dropping its future.
     pub fn new() -> Self {
         Self {
@@ -244,9 +282,21 @@ impl GithubFetcher {
             .with_context(|| {
                 format!("GitHub tarball request failed for {}", source_label(source))
             })?;
-        let bytes = response.bytes().await.with_context(|| {
-            format!("failed to read GitHub tarball for {}", source_label(source))
-        })?;
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_TARBALL_BYTES as u64)
+        {
+            anyhow::bail!(
+                "GitHub tarball for {} exceeds the {}-byte download limit",
+                source_label(source),
+                MAX_TARBALL_BYTES
+            );
+        }
+        let bytes = collect_bounded(response.bytes_stream(), MAX_TARBALL_BYTES)
+            .await
+            .with_context(|| {
+                format!("failed to read GitHub tarball for {}", source_label(source))
+            })?;
         let fallback_ref = source
             .reference
             .as_deref()
@@ -652,12 +702,34 @@ fn extract_github_tarball(
     bytes: &[u8],
     fallback_ref: &str,
 ) -> anyhow::Result<(BTreeMap<PathBuf, Vec<u8>>, String)> {
+    extract_github_tarball_with_limits(bytes, fallback_ref, ARCHIVE_LIMITS)
+}
+
+fn extract_github_tarball_with_limits(
+    bytes: &[u8],
+    fallback_ref: &str,
+    limits: ArchiveLimits,
+) -> anyhow::Result<(BTreeMap<PathBuf, Vec<u8>>, String)> {
     let decoder = GzDecoder::new(Cursor::new(bytes));
-    let mut archive = tar::Archive::new(decoder);
+    let stream_limit = u64::try_from(limits.stream_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut archive = tar::Archive::new(decoder.take(stream_limit));
     let mut prefix = None::<PathBuf>;
     let mut files = BTreeMap::new();
+    let mut entry_count = 0usize;
+    let mut total_bytes = 0usize;
 
     for entry in archive.entries().context("failed to read GitHub tarball")? {
+        entry_count = entry_count
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("GitHub tarball entry count overflow"))?;
+        if entry_count > limits.entries {
+            anyhow::bail!(
+                "GitHub tarball exceeds the {}-entry archive limit",
+                limits.entries
+            );
+        }
         let mut entry = entry.context("failed to read GitHub tar entry")?;
         if !entry.header().entry_type().is_file() {
             continue;
@@ -690,11 +762,60 @@ fn extract_github_tarball(
             continue;
         }
         let rel = normalize_relative_path(&rest, &path.display().to_string())?;
+        let declared_bytes = usize::try_from(
+            entry
+                .header()
+                .size()
+                .context("failed to read GitHub tar entry size")?,
+        )
+        .context("GitHub tar entry is too large for this platform")?;
+        if declared_bytes > limits.file_bytes {
+            anyhow::bail!(
+                "GitHub tar entry '{}' exceeds the {}-byte per-file limit",
+                path.display(),
+                limits.file_bytes
+            );
+        }
+        if total_bytes
+            .checked_add(declared_bytes)
+            .is_none_or(|total| total > limits.total_file_bytes)
+        {
+            anyhow::bail!(
+                "GitHub tarball exceeds the {}-byte expanded file-content limit",
+                limits.total_file_bytes
+            );
+        }
         let mut body = Vec::new();
-        entry
+        (&mut entry)
+            .take((limits.file_bytes as u64).saturating_add(1))
             .read_to_end(&mut body)
             .context("failed to read GitHub tar entry body")?;
-        files.insert(rel, body);
+        if body.len() > limits.file_bytes {
+            anyhow::bail!(
+                "GitHub tar entry '{}' exceeds the {}-byte per-file limit",
+                path.display(),
+                limits.file_bytes
+            );
+        }
+        total_bytes = total_bytes
+            .checked_add(body.len())
+            .ok_or_else(|| anyhow::anyhow!("GitHub tarball expanded size overflow"))?;
+        if total_bytes > limits.total_file_bytes {
+            anyhow::bail!(
+                "GitHub tarball exceeds the {}-byte expanded file-content limit",
+                limits.total_file_bytes
+            );
+        }
+        if files.insert(rel.clone(), body).is_some() {
+            anyhow::bail!("GitHub tarball contains duplicate path '{}'", rel.display());
+        }
+    }
+
+    if archive.into_inner().limit() == 0 {
+        anyhow::bail!(
+            "GitHub tarball exceeds the {}-byte decompressed archive limit",
+            limits.stream_bytes
+        );
     }
 
     if files.is_empty() {
@@ -986,6 +1107,122 @@ mod tests {
         assert_eq!(revision, "0123456789abcdef");
         assert!(files.contains_key(Path::new(".claude-plugin/plugin.json")));
         assert!(files.contains_key(Path::new("skills/a/SKILL.md")));
+    }
+
+    #[tokio::test]
+    async fn bounded_download_accepts_the_limit_and_rejects_the_next_byte() {
+        let exact = futures::stream::iter([
+            Ok::<_, std::io::Error>(b"ab".as_slice()),
+            Ok(b"cd".as_slice()),
+        ]);
+        assert_eq!(collect_bounded(exact, 4).await.unwrap(), b"abcd");
+
+        let oversized = futures::stream::iter([
+            Ok::<_, std::io::Error>(b"ab".as_slice()),
+            Ok(b"cde".as_slice()),
+        ]);
+        let error = collect_bounded(oversized, 4)
+            .await
+            .expect_err("the fifth byte must be rejected");
+        assert!(error.to_string().contains("4-byte download limit"));
+    }
+
+    #[test]
+    fn archive_limits_bound_entries_files_and_total_expansion() {
+        let two_files = build_test_tarball([
+            ("repo-abc/a", b"ab".as_slice()),
+            ("repo-abc/b", b"cd".as_slice()),
+        ]);
+        let cases = [
+            (
+                "entries",
+                ArchiveLimits {
+                    stream_bytes: 1024 * 1024,
+                    entries: 1,
+                    file_bytes: 2,
+                    total_file_bytes: 4,
+                },
+                "entry archive limit",
+            ),
+            (
+                "file bytes",
+                ArchiveLimits {
+                    stream_bytes: 1024 * 1024,
+                    entries: 2,
+                    file_bytes: 1,
+                    total_file_bytes: 4,
+                },
+                "per-file limit",
+            ),
+            (
+                "total bytes",
+                ArchiveLimits {
+                    stream_bytes: 1024 * 1024,
+                    entries: 2,
+                    file_bytes: 2,
+                    total_file_bytes: 3,
+                },
+                "expanded file-content limit",
+            ),
+        ];
+
+        for (case, limits, expected) in cases {
+            let error =
+                extract_github_tarball_with_limits(&two_files, "main", limits).expect_err(case);
+            assert!(
+                error.to_string().contains(expected),
+                "{case}: unexpected error: {error:?}"
+            );
+        }
+
+        let stream_error = extract_github_tarball_with_limits(
+            &two_files,
+            "main",
+            ArchiveLimits {
+                stream_bytes: 1,
+                entries: 2,
+                file_bytes: 2,
+                total_file_bytes: 4,
+            },
+        )
+        .expect_err("the decompressed tar stream must be bounded");
+        assert!(
+            stream_error.to_string().contains("GitHub tar"),
+            "unexpected error: {stream_error:?}"
+        );
+
+        let exact = extract_github_tarball_with_limits(
+            &two_files,
+            "main",
+            ArchiveLimits {
+                stream_bytes: 1024 * 1024,
+                entries: 2,
+                file_bytes: 2,
+                total_file_bytes: 4,
+            },
+        )
+        .expect("exact limits are accepted");
+        assert_eq!(exact.0.len(), 2);
+    }
+
+    #[test]
+    fn archive_rejects_duplicate_paths() {
+        let bytes = build_test_tarball([
+            ("repo-abc/same", b"first".as_slice()),
+            ("repo-abc/same", b"second".as_slice()),
+        ]);
+        let error = extract_github_tarball_with_limits(
+            &bytes,
+            "main",
+            ArchiveLimits {
+                stream_bytes: 1024 * 1024,
+                entries: 2,
+                file_bytes: 6,
+                total_file_bytes: 11,
+            },
+        )
+        .expect_err("duplicate archive paths are ambiguous");
+        assert!(error.to_string().contains("duplicate path 'same'"));
     }
 
     fn build_test_tarball<const N: usize>(files: [(&str, &[u8]); N]) -> Vec<u8> {
