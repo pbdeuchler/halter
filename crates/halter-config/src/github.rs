@@ -269,9 +269,9 @@ impl GithubFetcher {
         let base = normalized_source_path(source)?;
         let codex_manifest = join_relative_path(&base, Path::new(CODEX_MARKETPLACE_MANIFEST));
         let claude_manifest = join_relative_path(&base, Path::new(CLAUDE_MARKETPLACE_MANIFEST));
-        let (manifest_path, kind) = if repo.tree.is_file(&codex_manifest) {
+        let (manifest_path, kind) = if repo.tree.is_file(&codex_manifest)? {
             (codex_manifest, MarketplaceKind::Codex)
-        } else if repo.tree.is_file(&claude_manifest) {
+        } else if repo.tree.is_file(&claude_manifest)? {
             (claude_manifest, MarketplaceKind::Claude)
         } else {
             anyhow::bail!(
