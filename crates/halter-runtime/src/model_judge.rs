@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
+use anyhow::Context;
 use futures::TryStreamExt;
 use halter_protocol::{
     AssembledPrompt, AssistantMessage, AssistantPart, Message, MessageId, PanelIsolation,
@@ -118,12 +119,28 @@ pub(crate) fn run_full_turn_deliberation(
             new_messages_start: 0,
         };
 
-        let workspaces =
-            provision_workspaces(&blueprint, plan.isolation, &turn_id.0, plan.panel.len()).await;
-
         // Dropping this deliberation (the parent turn was aborted) stops the
-        // detached panel tasks too.
+        // detached provisioning and panel tasks too.
         let _panels_guard = cancel.clone().drop_guard();
+        let workspaces = match provision_workspaces(
+            &blueprint,
+            plan.isolation,
+            plan.panel.len(),
+            &cancel,
+        )
+        .await
+        {
+            Ok(workspaces) => workspaces,
+            Err(error) => {
+                warn!(
+                    target: MODEL_JUDGE_TRACE_TARGET,
+                    %error,
+                    "full-turn model-judge could not provide the requested workspace isolation; skipping the panel"
+                );
+                return None;
+            }
+        };
+
         // Each panel turn runs as its own task so the parent turn's future stays
         // `Send` and the panels genuinely run in parallel.
         let mut handles = Vec::with_capacity(plan.panel.len());
@@ -153,8 +170,8 @@ pub(crate) fn run_full_turn_deliberation(
             }
         }
 
-        for workspace in &workspaces {
-            workspace.cleanup(&blueprint).await;
+        for workspace in workspaces {
+            workspace.cleanup().await;
         }
         // A cancelled turn skips synthesis; its next provider call reports
         // the cancellation.
@@ -361,77 +378,144 @@ fn read_only_tool_names(tools: &ToolRuntime) -> Vec<String> {
 }
 
 /// Where a single panelist runs. `Shared` reuses the parent working directory;
-/// `Worktree` holds a provisioned git worktree path to be removed afterward.
+/// `Worktree` owns a temporary git worktree until explicit or drop cleanup.
 enum PanelWorkspace {
     Shared,
-    Worktree(PathBuf),
+    Worktree(TemporaryWorktree),
 }
 
 impl PanelWorkspace {
     fn dir(&self, blueprint: &SessionBlueprint) -> PathBuf {
         match self {
             Self::Shared => blueprint.working_dir.clone(),
-            Self::Worktree(path) => path.clone(),
+            Self::Worktree(worktree) => worktree.path().to_path_buf(),
         }
     }
 
-    async fn cleanup(&self, blueprint: &SessionBlueprint) {
-        if let Self::Worktree(path) = self {
-            remove_worktree(&blueprint.working_dir, path).await;
+    async fn cleanup(self) {
+        if let Self::Worktree(worktree) = self {
+            worktree.cleanup().await;
+        }
+    }
+}
+
+struct WorktreeCleanup {
+    repo: PathBuf,
+    path: PathBuf,
+    base: PathBuf,
+}
+
+impl WorktreeCleanup {
+    async fn run(self) {
+        if let Err(error) = remove_worktree(&self.repo, &self.path).await {
+            warn!(
+                target: MODEL_JUDGE_TRACE_TARGET,
+                %error,
+                path = %self.path.display(),
+                "full-turn model-judge could not unregister a temporary worktree"
+            );
+            if let Err(error) = tokio::fs::remove_dir_all(&self.path).await
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                warn!(
+                    target: MODEL_JUDGE_TRACE_TARGET,
+                    %error,
+                    path = %self.path.display(),
+                    "full-turn model-judge could not remove a temporary worktree directory"
+                );
+            }
+            let _ = run_git(&self.repo, &["worktree", "prune"]).await;
+        }
+        let _ = tokio::fs::remove_dir(&self.base).await;
+    }
+}
+
+/// A worktree is either handed to a panelist or cleaned by its provisioning
+/// task. Dropping either owner cannot silently leave the worktree behind.
+struct TemporaryWorktree {
+    cleanup: Option<WorktreeCleanup>,
+}
+
+impl TemporaryWorktree {
+    fn new(repo: PathBuf, path: PathBuf, base: PathBuf) -> Self {
+        Self {
+            cleanup: Some(WorktreeCleanup { repo, path, base }),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.cleanup.as_ref().expect("worktree is owned").path
+    }
+
+    async fn cleanup(mut self) {
+        self.cleanup.take().expect("worktree is owned").run().await;
+    }
+}
+
+impl Drop for TemporaryWorktree {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            tokio::spawn(cleanup.run());
         }
     }
 }
 
 /// Decide each panelist's workspace. For `Worktree` isolation in a git repo, a
-/// detached worktree is provisioned per panel under `.halter-panels/<turn>`;
-/// anything else (or any git failure) falls back to the shared directory.
+/// detached worktree is provisioned per panel under a unique `.halter-panels`
+/// directory. Requested isolation either succeeds for the whole panel or the
+/// panel does not run; it never silently transitions to the shared checkout.
 async fn provision_workspaces(
     blueprint: &SessionBlueprint,
     isolation: PanelIsolation,
-    turn_id: &str,
     count: usize,
-) -> Vec<PanelWorkspace> {
+    cancel: &CancellationToken,
+) -> anyhow::Result<Vec<PanelWorkspace>> {
     if isolation != PanelIsolation::Worktree {
-        return (0..count).map(|_| PanelWorkspace::Shared).collect();
+        return Ok((0..count).map(|_| PanelWorkspace::Shared).collect());
+    }
+    if count == 0 {
+        return Ok(Vec::new());
     }
 
-    let repo = &blueprint.working_dir;
-    if !is_git_repo(repo).await {
-        warn!(
-            target: MODEL_JUDGE_TRACE_TARGET,
-            working_dir = %repo.display(),
-            "full-turn model-judge worktree isolation requested but working dir is not a git repo; using shared workspace"
+    let repo = blueprint.working_dir.clone();
+    if !is_git_repo(&repo).await {
+        anyhow::bail!(
+            "worktree isolation requires a git repository, but {} is not one",
+            repo.display()
         );
-        return (0..count).map(|_| PanelWorkspace::Shared).collect();
     }
 
-    let base = repo.join(".halter-panels").join(turn_id);
-    if let Err(error) = tokio::fs::create_dir_all(&base).await {
-        warn!(
-            target: MODEL_JUDGE_TRACE_TARGET,
-            %error,
-            "full-turn model-judge could not create worktree base; using shared workspace"
-        );
-        return (0..count).map(|_| PanelWorkspace::Shared).collect();
-    }
+    let root = repo.join(".halter-panels");
+    tokio::fs::create_dir_all(&root)
+        .await
+        .with_context(|| format!("could not create worktree root {}", root.display()))?;
+    let base = root.join(SessionId::new().0);
+    tokio::fs::create_dir(&base)
+        .await
+        .with_context(|| format!("could not reserve worktree directory {}", base.display()))?;
 
     let mut workspaces = Vec::with_capacity(count);
     for index in 0..count {
         let path = base.join(index.to_string());
-        match add_worktree(repo, &path).await {
-            Ok(()) => workspaces.push(PanelWorkspace::Worktree(path)),
-            Err(error) => {
-                warn!(
-                    target: MODEL_JUDGE_TRACE_TARGET,
-                    %error,
-                    panel = index,
-                    "full-turn model-judge worktree add failed; using shared workspace for this panel"
-                );
-                workspaces.push(PanelWorkspace::Shared);
-            }
-        }
+        let owner = TemporaryWorktree::new(repo.clone(), path.clone(), base.clone());
+        let task_repo = repo.clone();
+        // The task owns cleanup while git runs. If the caller is cancelled or
+        // dropped, the detached task finishes provisioning and immediately
+        // drops the unclaimed worktree instead of leaking it.
+        let task = tokio::spawn(async move {
+            add_worktree(&task_repo, &path)
+                .await
+                .with_context(|| format!("could not provision panel {index}"))?;
+            Ok::<_, anyhow::Error>(PanelWorkspace::Worktree(owner))
+        });
+        let workspace = tokio::select! {
+            biased;
+            () = cancel.cancelled() => anyhow::bail!("worktree provisioning was cancelled"),
+            result = task => result.context("worktree provisioning task failed")??,
+        };
+        workspaces.push(workspace);
     }
-    workspaces
+    Ok(workspaces)
 }
 
 async fn is_git_repo(dir: &Path) -> bool {
@@ -447,11 +531,11 @@ async fn add_worktree(repo: &Path, path: &Path) -> anyhow::Result<()> {
     run_git(repo, &["worktree", "add", "--detach", path, "HEAD"]).await
 }
 
-async fn remove_worktree(repo: &Path, path: &Path) {
+async fn remove_worktree(repo: &Path, path: &Path) -> anyhow::Result<()> {
     let Some(path) = path.to_str() else {
-        return;
+        anyhow::bail!("worktree path is not valid UTF-8");
     };
-    let _ = run_git(repo, &["worktree", "remove", "--force", path]).await;
+    run_git(repo, &["worktree", "remove", "--force", path]).await
 }
 
 async fn run_git(dir: &Path, args: &[&str]) -> anyhow::Result<()> {
@@ -474,11 +558,14 @@ async fn run_git(dir: &Path, args: &[&str]) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::process::Command;
+    use std::time::Duration;
 
     use halter_protocol::{
         PanelIsolation, Revision, SessionBlueprint, SessionId, SubagentEventForwarding,
     };
     use halter_tools::{ToolRuntime, register_builtin_tools};
+    use tokio_util::sync::CancellationToken;
 
     use super::{PanelWorkspace, provision_workspaces, read_only_tool_names};
 
@@ -495,6 +582,62 @@ mod tests {
             max_turns: None,
             subagent_depth: 0,
         }
+    }
+
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let output = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("git should run");
+        assert!(
+            output.status.success(),
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn init_repo(dir: &std::path::Path, with_commit: bool) {
+        git(dir, &["init", "--quiet"]);
+        if with_commit {
+            git(
+                dir,
+                &[
+                    "-c",
+                    "user.name=Halter Test",
+                    "-c",
+                    "user.email=halter@example.invalid",
+                    "commit",
+                    "--quiet",
+                    "--allow-empty",
+                    "-m",
+                    "initial",
+                ],
+            );
+        }
+    }
+
+    async fn wait_for_empty_panel_root(root: &std::path::Path) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let empty = match tokio::fs::read_dir(root).await {
+                    Ok(mut entries) => entries
+                        .next_entry()
+                        .await
+                        .expect("read panel root")
+                        .is_none(),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                    Err(error) => panic!("read panel root: {error}"),
+                };
+                if empty {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("temporary panel worktrees should be cleaned");
     }
 
     #[test]
@@ -527,8 +670,14 @@ mod tests {
     #[tokio::test]
     async fn provision_workspaces_shared_for_non_worktree_isolation() {
         let blueprint = test_blueprint(PathBuf::from("/tmp"));
-        let workspaces =
-            provision_workspaces(&blueprint, PanelIsolation::ReadOnly, "turn", 3).await;
+        let workspaces = provision_workspaces(
+            &blueprint,
+            PanelIsolation::ReadOnly,
+            3,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(workspaces.len(), 3);
         assert!(
             workspaces
@@ -538,18 +687,102 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn provision_workspaces_falls_back_to_shared_outside_a_git_repo() {
+    async fn worktree_isolation_fails_closed_outside_a_git_repo() {
         let temp = tempfile::tempdir().expect("tempdir");
         let blueprint = test_blueprint(temp.path().to_path_buf());
-        let workspaces =
-            provision_workspaces(&blueprint, PanelIsolation::Worktree, "turn", 2).await;
-        assert_eq!(workspaces.len(), 2);
+        let result = provision_workspaces(
+            &blueprint,
+            PanelIsolation::Worktree,
+            2,
+            &CancellationToken::new(),
+        )
+        .await;
         assert!(
-            workspaces
-                .iter()
-                .all(|workspace| matches!(workspace, PanelWorkspace::Shared)),
-            "a non-git working dir must fall back to the shared workspace"
+            result.is_err(),
+            "worktree isolation must not degrade to the shared workspace"
         );
+    }
+
+    #[tokio::test]
+    async fn provisioned_worktrees_are_unique_and_cleaned_explicitly() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        init_repo(temp.path(), true);
+        let blueprint = test_blueprint(temp.path().to_path_buf());
+        let workspaces = provision_workspaces(
+            &blueprint,
+            PanelIsolation::Worktree,
+            2,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let paths: Vec<_> = workspaces
+            .iter()
+            .map(|workspace| workspace.dir(&blueprint))
+            .collect();
+        assert_ne!(paths[0], paths[1]);
+        assert!(paths.iter().all(|path| path.is_dir()));
+        assert!(
+            paths
+                .iter()
+                .all(|path| path.starts_with(temp.path().join(".halter-panels")))
+        );
+
+        for workspace in workspaces {
+            workspace.cleanup().await;
+        }
+        assert!(paths.iter().all(|path| !path.exists()));
+        wait_for_empty_panel_root(&temp.path().join(".halter-panels")).await;
+    }
+
+    #[tokio::test]
+    async fn failed_or_cancelled_provisioning_cleans_its_owned_paths() {
+        let no_head = tempfile::tempdir().expect("tempdir");
+        init_repo(no_head.path(), false);
+        let result = provision_workspaces(
+            &test_blueprint(no_head.path().to_path_buf()),
+            PanelIsolation::Worktree,
+            1,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "a repository without HEAD cannot provision"
+        );
+        wait_for_empty_panel_root(&no_head.path().join(".halter-panels")).await;
+
+        let cancelled = tempfile::tempdir().expect("tempdir");
+        init_repo(cancelled.path(), true);
+        let token = CancellationToken::new();
+        token.cancel();
+        let result = provision_workspaces(
+            &test_blueprint(cancelled.path().to_path_buf()),
+            PanelIsolation::Worktree,
+            1,
+            &token,
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "cancelled provisioning must stop the panel"
+        );
+        wait_for_empty_panel_root(&cancelled.path().join(".halter-panels")).await;
+    }
+
+    #[tokio::test]
+    async fn worktree_root_creation_failure_stops_the_panel() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        init_repo(temp.path(), true);
+        std::fs::write(temp.path().join(".halter-panels"), "occupied").expect("occupy root");
+        let result = provision_workspaces(
+            &test_blueprint(temp.path().to_path_buf()),
+            PanelIsolation::Worktree,
+            1,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(result.is_err(), "an unavailable root must stop the panel");
     }
 }
 
