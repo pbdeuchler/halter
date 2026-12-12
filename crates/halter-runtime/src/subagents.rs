@@ -53,7 +53,32 @@ impl RuntimeSubagentState {
 struct SubagentRegistry {
     entries: HashMap<String, RegisteredSubagent>,
     closing_sessions: HashMap<SessionId, usize>,
+    closed_sessions: HashSet<SessionId>,
     closing_turns: HashMap<SessionId, ClosingTurn>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParentSessionState {
+    Open,
+    Closing,
+    Closed,
+}
+
+fn durable_parent_state(events: &[halter_protocol::SessionEvent]) -> ParentSessionState {
+    events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.payload {
+            halter_protocol::SessionEventPayload::SessionShutdownComplete => {
+                Some(ParentSessionState::Closed)
+            }
+            halter_protocol::SessionEventPayload::SessionStarted
+            | halter_protocol::SessionEventPayload::SessionResumed => {
+                Some(ParentSessionState::Open)
+            }
+            _ => None,
+        })
+        .unwrap_or(ParentSessionState::Open)
 }
 
 #[derive(Clone)]
@@ -512,6 +537,7 @@ impl RuntimeSubagentControl {
             *remaining -= 1;
             if *remaining == 0 {
                 registry.closing_sessions.remove(closed);
+                registry.closed_sessions.insert(closed.clone());
             }
         }
         drop(registry);
@@ -573,6 +599,7 @@ impl RuntimeSubagentControl {
         records: impl IntoIterator<Item = SubagentRecord>,
     ) {
         let mut registry = self.inner.registry();
+        registry.closed_sessions.remove(parent);
         for SubagentRecord { status, generation } in records {
             let already_registered = registry.entries.contains_key(&status.agent_id.0);
             if !already_registered && status.state != SubagentState::Closed {
@@ -700,13 +727,7 @@ impl RuntimeSubagentControl {
             return Ok(());
         }
         let events = self.inner.services.sessions.replay(session_id).await?;
-        let already_ended = events.iter().rev().find_map(|event| match event.payload {
-            halter_protocol::SessionEventPayload::SessionShutdownComplete => Some(true),
-            halter_protocol::SessionEventPayload::SessionStarted
-            | halter_protocol::SessionEventPayload::SessionResumed => Some(false),
-            _ => None,
-        }) == Some(true);
-        if !already_ended {
+        if durable_parent_state(&events) != ParentSessionState::Closed {
             SessionExecutor::new(self.inner.services.clone(), session_id.clone())?
                 .shutdown("parent_session_closed", CancellationToken::new())
                 .await?;
@@ -753,12 +774,38 @@ impl RuntimeSubagentControl {
                 .check_subagent_spawn_typed(parent.blueprint.subagent_depth, active)
                 .await?;
 
+            let durable_state = durable_parent_state(
+                &self
+                    .inner
+                    .services
+                    .sessions
+                    .replay(&parent.blueprint.session_id)
+                    .await?,
+            );
+
             let mut registry = self.inner.registry();
-            if registry
+            let parent_state = if durable_state == ParentSessionState::Closed
+                || registry
+                    .closed_sessions
+                    .contains(&parent.blueprint.session_id)
+            {
+                ParentSessionState::Closed
+            } else if registry
                 .closing_sessions
                 .contains_key(&parent.blueprint.session_id)
             {
-                anyhow::bail!("failed to execute spawn_agent tool: parent session is closing");
+                ParentSessionState::Closing
+            } else {
+                ParentSessionState::Open
+            };
+            match parent_state {
+                ParentSessionState::Open => {}
+                ParentSessionState::Closing => {
+                    anyhow::bail!("failed to execute spawn_agent tool: parent session is closing")
+                }
+                ParentSessionState::Closed => {
+                    anyhow::bail!("failed to execute spawn_agent tool: parent session is closed")
+                }
             }
             let active_now = active_subagent_count(&registry);
             if active_now != active {
@@ -1667,6 +1714,65 @@ mod tests {
             &requests[0].messages[1],
             Message::User(user) if user.plain_text() == "delegate this"
         ));
+    }
+
+    #[tokio::test]
+    async fn resumed_parent_reopens_subagent_admission() {
+        let services = test_services(Arc::new(RecordingProvider::new(Arc::default())));
+        let control = RuntimeSubagentControl::new(services.clone());
+        let parent = parent_context();
+        store_parent_session(&services, &parent).await;
+        commit_parent_event(
+            &services,
+            &parent.blueprint.session_id,
+            halter_protocol::SessionEventPayload::SessionStarted,
+        )
+        .await;
+
+        control
+            .close_session(&parent.blueprint.session_id)
+            .await
+            .unwrap();
+        let error = control
+            .spawn(
+                &parent,
+                spawn_request("must not run"),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("closed parent must reject spawn");
+        assert!(error.to_string().contains("parent session is closed"));
+
+        commit_parent_event(
+            &services,
+            &parent.blueprint.session_id,
+            halter_protocol::SessionEventPayload::SessionShutdownComplete,
+        )
+        .await;
+        commit_parent_event(
+            &services,
+            &parent.blueprint.session_id,
+            halter_protocol::SessionEventPayload::SessionResumed,
+        )
+        .await;
+        control
+            .restore(&parent.blueprint.session_id, std::iter::empty())
+            .await;
+        let spawned = control
+            .spawn(
+                &parent,
+                spawn_request("run after resume"),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("resumed parent accepts spawn");
+        let control_api: Arc<dyn SubagentControl> = Arc::new(control);
+        assert_eq!(
+            status_of(&control_api, &spawned.agent_id, 5_000)
+                .await
+                .state,
+            SubagentState::Completed
+        );
     }
 
     #[tokio::test]
@@ -3707,6 +3813,35 @@ mod tests {
             ))
             .await
             .expect("store parent session");
+    }
+
+    async fn commit_parent_event(
+        services: &Arc<RuntimeServices>,
+        parent: &SessionId,
+        payload: halter_protocol::SessionEventPayload,
+    ) {
+        let head = services
+            .sessions
+            .load_session(parent)
+            .await
+            .expect("load parent")
+            .expect("parent exists")
+            .head_sequence;
+        services
+            .sessions
+            .commit(
+                parent,
+                None,
+                Some(head),
+                None,
+                vec![halter_protocol::PendingEvent::new(
+                    parent.clone(),
+                    halter_protocol::Delivery::Lossless,
+                    payload,
+                )],
+            )
+            .await
+            .expect("commit parent event");
     }
 
     /// Regression (M4): a `SubagentStop` hook that always blocks must not

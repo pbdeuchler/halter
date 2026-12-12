@@ -36,11 +36,12 @@ use halter_protocol::{
 };
 use halter_providers::{FakeProvider, Provider};
 use halter_session::{InMemorySessionStore, SessionStore, SqliteSessionStore, StoredSession};
-use halter_tools::SubagentParentContext;
+use halter_tools::{SubagentControl, SubagentParentContext};
 use proptest::prelude::*;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::subagents::RuntimeSubagentControl;
 use crate::{
     SessionError, SessionEventStream, SessionHandle, SessionInit, SessionRuntime, Submission,
 };
@@ -421,9 +422,6 @@ struct Run {
     child_logs: BTreeMap<AgentId, Vec<SessionEvent>>,
     /// Resumes that failed, with their errors, by incarnation.
     resume_failures: Vec<(usize, String)>,
-    /// Spawns that outlived their parent's close; see
-    /// `Harness::close_spawn_into_closed_parent`.
-    spawns_into_closed_parent: usize,
 }
 
 type Drain = JoinHandle<(Vec<SessionEvent>, Option<String>)>;
@@ -661,8 +659,8 @@ impl Harness {
     /// before closing children, so a spawn never outlives its parent. The
     /// harness reproduces that fence by spawning only into an open session
     /// with no other call in flight, and awaiting the spawn before the next
-    /// operation. `SubagentControl::spawn` itself does not check that the
-    /// parent is open; see `spawn_into_closed_parent_is_accepted`.
+    /// operation. The control's parent-lifecycle check closes the remaining
+    /// race with an asynchronous session shutdown.
     async fn spawn_subagent(&mut self) {
         self.barrier().await;
         if self
@@ -706,40 +704,6 @@ impl Harness {
             )
         });
         self.barrier().await;
-        self.close_spawn_into_closed_parent().await;
-    }
-
-    /// Known gap: `SubagentControl::spawn` does not refuse a parent that
-    /// has closed (see `spawn_into_closed_parent_is_accepted`). The harness
-    /// spawns only into an open session, but a session that fails
-    /// asynchronously can finish closing while the spawn is in flight; the
-    /// child then outlives its parent's cleanup. The subagent tool cannot do
-    /// this, since it spawns inside a turn the session awaits before cleanup,
-    /// so the harness closes such a child, as the parent's cleanup would
-    /// have, and counts the occurrence. Remove this once spawn refuses closed
-    /// parents.
-    async fn close_spawn_into_closed_parent(&mut self) {
-        let Some(Call {
-            outcome: Outcome::Spawn(Ok(agent)),
-            ..
-        }) = self.run.calls.last()
-        else {
-            return;
-        };
-        if self
-            .handle
-            .as_ref()
-            .is_none_or(|handle| handle.status() != SessionStatus::Closed)
-        {
-            return;
-        }
-        let request = CloseSubagentRequest {
-            target: agent.clone(),
-            timeout_ms: None,
-        };
-        let control = self.runtime.subagent_control();
-        let _ = tokio::time::timeout(CALL_TIMEOUT, control.close(request)).await;
-        self.run.spawns_into_closed_parent += 1;
     }
 
     fn spawned_subagents(&self) -> Vec<AgentId> {
@@ -1708,9 +1672,6 @@ fn generator_coverage() {
             };
             seen.insert(name);
         }
-        if run.spawns_into_closed_parent > 0 {
-            seen.insert("spawn into closed parent (known gap)".into());
-        }
         if run.incarnations.len() > 1 {
             seen.insert("reopened".into());
         }
@@ -1739,14 +1700,11 @@ fn generator_coverage() {
     }
 }
 
-/// Documents current behaviour rather than a requirement: the public
-/// `SubagentControl::spawn` does not check that the parent session is open.
-/// A spawn into a session that already shut down succeeds, and its records
-/// are appended to the closed session's log after `SessionShutdownComplete`.
-/// The subagent tool never does this, because it spawns inside a turn that
-/// shutdown awaits. If spawn starts refusing closed parents, update this.
+/// A closed parent cannot acquire new child ownership. This is checked from
+/// the durable log as well as the in-memory shutdown fence, so it also holds
+/// after a process restart.
 #[test]
-fn spawn_into_closed_parent_is_accepted() {
+fn spawn_into_closed_parent_is_rejected() {
     let run = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .start_paused(true)
@@ -1767,7 +1725,9 @@ fn spawn_into_closed_parent_is_accepted() {
                 .shutdown(None)
                 .await
                 .unwrap();
-            let control = harness.runtime.subagent_control();
+            // A fresh controller has no in-memory closure history. Rejection
+            // must therefore come from the durable parent lifecycle.
+            let control = RuntimeSubagentControl::new(harness.services.clone());
             let stored = harness
                 .services
                 .sessions
@@ -1791,7 +1751,11 @@ fn spawn_into_closed_parent_is_accepted() {
             let spawned = control
                 .spawn(&parent, request, CancellationToken::new())
                 .await;
-            assert!(spawned.is_ok(), "spawn into a closed parent is accepted");
+            let error = spawned.expect_err("spawn into a closed parent must fail");
+            assert!(
+                error.to_string().contains("parent session is closed"),
+                "unexpected error: {error:#}"
+            );
             harness.finish().await
         });
     let closed_at = run
@@ -1800,9 +1764,9 @@ fn spawn_into_closed_parent_is_accepted() {
         .position(|event| matches!(event.payload, SessionEventPayload::SessionShutdownComplete))
         .expect("parent shut down");
     assert!(
-        run.log[closed_at..]
+        !run.log[closed_at..]
             .iter()
             .any(|event| matches!(event.payload, SessionEventPayload::SubagentUpdated { .. })),
-        "the child is recorded in the closed parent's log"
+        "a rejected spawn must not append child records after parent shutdown"
     );
 }
