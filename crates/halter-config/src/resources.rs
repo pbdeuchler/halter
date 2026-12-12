@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
-#[cfg(feature = "remote-plugins")]
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 #[cfg(feature = "remote-plugins")]
@@ -235,8 +234,8 @@ pub(crate) trait PluginTree {
     }
     fn read(&self, rel: &Path) -> io::Result<Vec<u8>>;
     fn read_dir(&self, rel: &Path) -> io::Result<Vec<TreeEntry>>;
-    fn is_file(&self, rel: &Path) -> bool;
-    fn is_dir(&self, rel: &Path) -> bool;
+    fn is_file(&self, rel: &Path) -> io::Result<bool>;
+    fn is_dir(&self, rel: &Path) -> io::Result<bool>;
 }
 
 #[derive(Debug, Clone)]
@@ -258,6 +257,24 @@ impl DiskTree {
             stable_root,
         })
     }
+
+    /// Resolve an existing entry and keep every symlink hop inside the plugin.
+    fn resolve(&self, rel: &Path) -> io::Result<PathBuf> {
+        let attempted = self.stable_path(rel);
+        let resolved = fs::canonicalize(&attempted)?;
+        if resolved.starts_with(&self.stable_root) {
+            Ok(resolved)
+        } else {
+            Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!(
+                    "plugin path '{}' resolves outside plugin root '{}'",
+                    attempted.display(),
+                    self.stable_root.display()
+                ),
+            ))
+        }
+    }
 }
 
 impl PluginTree for DiskTree {
@@ -270,12 +287,12 @@ impl PluginTree for DiskTree {
     }
 
     fn read(&self, rel: &Path) -> io::Result<Vec<u8>> {
-        fs::read(self.stable_path(rel))
+        fs::read(self.resolve(rel)?)
     }
 
     fn read_dir(&self, rel: &Path) -> io::Result<Vec<TreeEntry>> {
         let mut entries = Vec::new();
-        for entry in fs::read_dir(self.stable_path(rel))? {
+        for entry in fs::read_dir(self.resolve(rel)?)? {
             let entry = entry?;
             let kind = if entry.file_type()?.is_dir() {
                 TreeEntryKind::Dir
@@ -291,12 +308,20 @@ impl PluginTree for DiskTree {
         Ok(entries)
     }
 
-    fn is_file(&self, rel: &Path) -> bool {
-        self.stable_path(rel).is_file()
+    fn is_file(&self, rel: &Path) -> io::Result<bool> {
+        match self.resolve(rel) {
+            Ok(path) => Ok(path.is_file()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
-    fn is_dir(&self, rel: &Path) -> bool {
-        self.stable_path(rel).is_dir()
+    fn is_dir(&self, rel: &Path) -> io::Result<bool> {
+        match self.resolve(rel) {
+            Ok(path) => Ok(path.is_dir()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -320,7 +345,7 @@ impl MemTree {
 
     pub(crate) fn scoped(&self, rel: &Path, root: PathBuf) -> anyhow::Result<Self> {
         let rel = normalize_relative_path(rel, &rel.display().to_string())?;
-        if !rel.as_os_str().is_empty() && !self.is_dir(&rel) {
+        if !rel.as_os_str().is_empty() && !self.is_dir(&rel)? {
             anyhow::bail!(
                 "remote plugin path '{}' does not exist or is not a directory",
                 rel.display()
@@ -360,7 +385,7 @@ impl PluginTree for MemTree {
 
     fn read_dir(&self, rel: &Path) -> io::Result<Vec<TreeEntry>> {
         let storage = self.storage_path(rel);
-        if !self.is_dir(rel) {
+        if !self.is_dir(rel)? {
             return Err(io::Error::new(
                 ErrorKind::NotFound,
                 format!("remote tree directory '{}' not found", rel.display()),
@@ -401,21 +426,21 @@ impl PluginTree for MemTree {
             .collect())
     }
 
-    fn is_file(&self, rel: &Path) -> bool {
-        self.files.contains_key(&self.storage_path(rel))
+    fn is_file(&self, rel: &Path) -> io::Result<bool> {
+        Ok(self.files.contains_key(&self.storage_path(rel)))
     }
 
-    fn is_dir(&self, rel: &Path) -> bool {
+    fn is_dir(&self, rel: &Path) -> io::Result<bool> {
         let storage = self.storage_path(rel);
         if storage.as_os_str().is_empty() {
-            return !self.files.is_empty();
+            return Ok(!self.files.is_empty());
         }
-        self.files.keys().any(|file| {
+        Ok(self.files.keys().any(|file| {
             path_has_prefix(file, &storage)
                 && strip_prefix_components(file, &storage)
                     .map(|rest| rest.components().next().is_some())
                     .unwrap_or(false)
-        })
+        }))
     }
 }
 
@@ -423,11 +448,15 @@ pub(crate) fn load_plugin_tree<T: PluginTree>(
     tree: &T,
     options: PluginLoadOptions,
 ) -> anyhow::Result<Option<LoadedPlugin>> {
-    let Some(manifest_path) = manifest_candidates(options.manifest_search)
-        .iter()
-        .map(PathBuf::from)
-        .find(|path| tree.is_file(path))
-    else {
+    let mut manifest_path = None;
+    for candidate in manifest_candidates(options.manifest_search) {
+        let candidate = PathBuf::from(candidate);
+        if tree.is_file(&candidate)? {
+            manifest_path = Some(candidate);
+            break;
+        }
+    }
+    let Some(manifest_path) = manifest_path else {
         #[cfg(feature = "remote-plugins")]
         if options.missing_manifest == MissingManifest::Error {
             anyhow::bail!(
@@ -458,9 +487,9 @@ pub(crate) fn load_plugin_tree<T: PluginTree>(
     let mut visited_skill_dirs = BTreeSet::new();
     for skill_path in &manifest.skills {
         let resolved = resolve_plugin_path(skill_path)?;
-        if tree.is_file(&join_relative_path(&resolved, Path::new("SKILL.md"))) {
+        if tree.is_file(&join_relative_path(&resolved, Path::new("SKILL.md")))? {
             skills.push(load_skill_from_tree(tree, &resolved)?);
-        } else if tree.is_dir(&resolved) {
+        } else if tree.is_dir(&resolved)? {
             collect_skills_in_tree(tree, &resolved, &mut visited_skill_dirs, &mut skills)?;
         } else {
             anyhow::bail!(
@@ -479,9 +508,9 @@ pub(crate) fn load_plugin_tree<T: PluginTree>(
     let mut agents = Vec::new();
     for agent_path in &manifest.agents {
         let resolved = resolve_plugin_path(agent_path)?;
-        if tree.is_file(&resolved) {
+        if tree.is_file(&resolved)? {
             agents.push(load_agent_file_from_tree(tree, &resolved)?);
-        } else if tree.is_dir(&resolved) {
+        } else if tree.is_dir(&resolved)? {
             load_agent_dir_from_tree(tree, &resolved, &mut agents)?;
         } else {
             anyhow::bail!(
@@ -614,7 +643,7 @@ fn collect_skills_in_tree<T: PluginTree>(
     for entry in tree.read_dir(rel)? {
         if entry.kind == TreeEntryKind::Dir {
             let skill_md = join_relative_path(&entry.rel, Path::new("SKILL.md"));
-            if tree.is_file(&skill_md) {
+            if tree.is_file(&skill_md)? {
                 sink.push(load_skill_from_tree(tree, &entry.rel)?);
             } else {
                 collect_skills_in_tree(tree, &entry.rel, visited, sink)?;
@@ -705,7 +734,7 @@ fn load_plugin_hooks<T: PluginTree>(
         Some(component) => Some(resolve_plugin_path(component)?),
         None => {
             let candidate = PathBuf::from("hooks/hooks.json");
-            tree.is_file(&candidate).then_some(candidate)
+            tree.is_file(&candidate)?.then_some(candidate)
         }
     };
     let Some(source_rel) = hooks_rel else {
@@ -1024,6 +1053,94 @@ mod tests {
         assert_eq!(plugin.manifest.name, "codex-plugin");
         assert_eq!(plugin.skills.len(), 1);
         assert_eq!(plugin.skills[0].name, "codex-skill");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_plugin_rejects_manifest_symlink_outside_its_root() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let plugin_root = temp.path().join("plugin");
+        let manifest_dir = plugin_root.join(".codex-plugin");
+        let outside = temp.path().join("outside.json");
+        fs::create_dir_all(&manifest_dir).expect("manifest dir");
+        fs::write(&outside, r#"{"name":"outside","version":"1.0.0"}"#).expect("outside manifest");
+        symlink(&outside, manifest_dir.join("plugin.json")).expect("manifest symlink");
+
+        let tree = DiskTree::new(plugin_root).expect("tree");
+        let error = load_plugin_tree(&tree, PluginLoadOptions::disk_scan())
+            .expect_err("an external manifest must be rejected");
+        assert!(
+            error.to_string().contains("resolves outside plugin root"),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_plugin_rejects_component_symlink_outside_its_root() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let plugin_root = temp.path().join("plugin");
+        let manifest_dir = plugin_root.join(".codex-plugin");
+        let skills_dir = plugin_root.join("skills");
+        let outside_skill = temp.path().join("outside-skill");
+        fs::create_dir_all(&manifest_dir).expect("manifest dir");
+        fs::create_dir_all(&skills_dir).expect("skills dir");
+        fs::create_dir_all(&outside_skill).expect("outside skill");
+        fs::write(
+            manifest_dir.join("plugin.json"),
+            r#"{"name":"unsafe","version":"1.0.0","skills":["./skills/reviewer"]}"#,
+        )
+        .expect("manifest");
+        fs::write(
+            outside_skill.join("SKILL.md"),
+            "---\nname: escaped\n---\n\nOutside.\n",
+        )
+        .expect("outside skill body");
+        symlink(&outside_skill, skills_dir.join("reviewer")).expect("skill symlink");
+
+        let tree = DiskTree::new(plugin_root).expect("tree");
+        let error = load_plugin_tree(&tree, PluginLoadOptions::disk_scan())
+            .expect_err("an external component must be rejected");
+        assert!(
+            error.to_string().contains("resolves outside plugin root"),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_plugin_allows_symlinks_that_resolve_inside_its_root() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let plugin_root = temp.path().join("plugin");
+        let manifest_dir = plugin_root.join(".codex-plugin");
+        let skills_dir = plugin_root.join("skills");
+        let actual_skill = plugin_root.join("internal/reviewer");
+        fs::create_dir_all(&manifest_dir).expect("manifest dir");
+        fs::create_dir_all(&skills_dir).expect("skills dir");
+        fs::create_dir_all(&actual_skill).expect("actual skill");
+        fs::write(
+            manifest_dir.join("plugin.json"),
+            r#"{"name":"safe","version":"1.0.0","skills":["./skills/reviewer"]}"#,
+        )
+        .expect("manifest");
+        fs::write(
+            actual_skill.join("SKILL.md"),
+            "---\nname: internal\n---\n\nInside.\n",
+        )
+        .expect("skill body");
+        symlink(&actual_skill, skills_dir.join("reviewer")).expect("skill symlink");
+
+        let tree = DiskTree::new(plugin_root).expect("tree");
+        let plugin = load_plugin_tree(&tree, PluginLoadOptions::disk_scan())
+            .expect("load")
+            .expect("plugin");
+        assert_eq!(plugin.skills[0].name, "internal");
     }
 
     #[test]
