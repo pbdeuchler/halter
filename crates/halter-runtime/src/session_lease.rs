@@ -10,13 +10,13 @@
 // Subagent records touch no transcript, so the holder also takes them at each
 // of its own commits (`take_subagent_records`) rather than at release.
 //
-// A subagent record whose commit fails is not dropped: it waits as
-// undelivered and goes out ahead of every newer write for its session, seeded
-// into the next lease or committed with the next immediate dispatch. Records
-// carry generations, so a late delivery cannot override a newer generation,
-// and delivering in order keeps it from overwriting a newer record of the
-// same generation (`Running` then `Completed` share one). Later
-// dispatches read the `once` hook ids of queued ones (`queued_hook_ids`),
+// A write whose commit fails is not dropped: it waits as undelivered and goes
+// out ahead of every newer write for its session, seeded into the next lease
+// or committed with the next immediate dispatch. Subagent records carry
+// generations, so a late delivery cannot override a newer generation, and
+// delivering in order keeps it from overwriting a newer record of the same
+// generation (`Running` then `Completed` share one). Later hook dispatches
+// read the `once` ids of queued and undelivered hooks (`queued_hook_ids`),
 // since the checkpoint has not caught up with them.
 
 use std::collections::hash_map::Entry;
@@ -41,22 +41,23 @@ pub struct SessionLeases {
 struct Writes {
     /// Sessions with a lease holder, and the writes queued behind it.
     held: HashMap<SessionId, Vec<OutOfTurn>>,
-    /// Subagent records whose commit failed, oldest first.
-    undelivered: HashMap<SessionId, Vec<SubagentRecord>>,
+    /// Writes whose commit failed, oldest first.
+    undelivered: HashMap<SessionId, Vec<OutOfTurn>>,
 }
 
 impl Writes {
-    /// Hold `records` for redelivery ahead of anything already waiting.
-    fn hold_undelivered(&mut self, session_id: &SessionId, mut records: Vec<SubagentRecord>) {
-        if records.is_empty() {
+    /// Hold `writes` for redelivery ahead of anything already waiting.
+    fn hold_undelivered(&mut self, session_id: &SessionId, mut writes: Vec<OutOfTurn>) {
+        if writes.is_empty() {
             return;
         }
         let waiting = self.undelivered.entry(session_id.clone()).or_default();
-        records.append(waiting);
-        *waiting = records;
+        writes.append(waiting);
+        *waiting = writes;
     }
 }
 
+#[cfg(test)]
 fn subagent_records(writes: &[OutOfTurn]) -> Vec<SubagentRecord> {
     writes
         .iter()
@@ -68,6 +69,7 @@ fn subagent_records(writes: &[OutOfTurn]) -> Vec<SubagentRecord> {
 }
 
 /// A write that originated outside the session's writer.
+#[derive(Clone)]
 pub(crate) enum OutOfTurn {
     Hooks(ExecutedHookDispatch),
     Subagent(SubagentRecord),
@@ -85,7 +87,7 @@ impl SessionLeases {
             let undelivered = writes.undelivered.remove(session_id).unwrap_or_default();
             match writes.held.entry(session_id.clone()) {
                 Entry::Vacant(slot) => {
-                    slot.insert(undelivered.into_iter().map(OutOfTurn::Subagent).collect());
+                    slot.insert(undelivered);
                     return;
                 }
                 Entry::Occupied(_) => writes.hold_undelivered(session_id, undelivered),
@@ -108,10 +110,10 @@ impl SessionLeases {
         let mut writes = self.writes.lock().await;
         let outcome = match writes.held.remove(session_id) {
             Some(queued) if !queued.is_empty() => {
-                let records = subagent_records(&queued);
+                let retry = queued.clone();
                 let outcome = commit(queued).await;
                 if outcome.is_err() {
-                    writes.hold_undelivered(session_id, records);
+                    writes.hold_undelivered(session_id, retry);
                 }
                 outcome
             }
@@ -153,11 +155,14 @@ impl SessionLeases {
             Some(queued) => {
                 queued.splice(0..0, records.into_iter().map(OutOfTurn::Subagent));
             }
-            None => writes.hold_undelivered(session_id, records),
+            None => writes.hold_undelivered(
+                session_id,
+                records.into_iter().map(OutOfTurn::Subagent).collect(),
+            ),
         }
     }
 
-    /// The `once` hook ids fired by hook dispatches queued behind the lease,
+    /// The `once` hook ids fired by queued or undelivered hook dispatches,
     /// which the checkpoint does not hold yet.
     pub(crate) async fn queued_hook_ids(&self, session_id: &SessionId) -> BTreeSet<String> {
         let writes = self.writes.lock().await;
@@ -165,6 +170,7 @@ impl SessionLeases {
             .held
             .get(session_id)
             .into_iter()
+            .chain(writes.undelivered.get(session_id))
             .flatten()
             .filter_map(|write| match write {
                 OutOfTurn::Hooks(dispatch) => Some(&dispatch.fired_hook_ids),
@@ -176,7 +182,7 @@ impl SessionLeases {
     }
 
     /// Queue `dispatch` behind the lease holder, or commit it now (after any
-    /// undelivered subagent records) when the session has no writer.
+    /// undelivered writes) when the session has no writer.
     pub(crate) async fn dispatch<F, Fut>(
         &self,
         session_id: &SessionId,
@@ -192,18 +198,12 @@ impl SessionLeases {
             queued.push(dispatch);
             return Ok(());
         }
-        let mut batch = writes
-            .undelivered
-            .remove(session_id)
-            .unwrap_or_default()
-            .into_iter()
-            .map(OutOfTurn::Subagent)
-            .collect::<Vec<_>>();
+        let mut batch = writes.undelivered.remove(session_id).unwrap_or_default();
         batch.push(dispatch);
-        let records = subagent_records(&batch);
+        let retry = batch.clone();
         let outcome = commit(batch).await;
         if outcome.is_err() {
-            writes.hold_undelivered(session_id, records);
+            writes.hold_undelivered(session_id, retry);
         }
         outcome
     }
@@ -263,6 +263,13 @@ mod tests {
 
     fn hooks() -> OutOfTurn {
         OutOfTurn::Hooks(ExecutedHookDispatch::default())
+    }
+
+    fn fired(ids: &[&str]) -> OutOfTurn {
+        OutOfTurn::Hooks(ExecutedHookDispatch {
+            fired_hook_ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+            ..ExecutedHookDispatch::default()
+        })
     }
 
     fn committer(
@@ -398,12 +405,6 @@ mod tests {
     }
     #[tokio::test]
     async fn queued_hook_ids_unions_the_queued_dispatches() {
-        let fired = |ids: &[&str]| {
-            OutOfTurn::Hooks(ExecutedHookDispatch {
-                fired_hook_ids: ids.iter().map(|id| (*id).to_owned()).collect(),
-                ..ExecutedHookDispatch::default()
-            })
-        };
         // (case, lease held, queued writes, expected ids)
         type Case = (&'static str, bool, Vec<OutOfTurn>, Vec<&'static str>);
         let cases: [Case; 3] = [
@@ -435,6 +436,98 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn failed_hook_writes_remain_ordered_and_suppress_once_reruns() {
+        fn labels(writes: &[OutOfTurn]) -> Vec<String> {
+            writes
+                .iter()
+                .map(|write| match write {
+                    OutOfTurn::Hooks(dispatch) => {
+                        format!("hook:{}", dispatch.fired_hook_ids.join(","))
+                    }
+                    OutOfTurn::Subagent(record) => {
+                        format!("subagent:{:?}", record.status.state)
+                    }
+                })
+                .collect()
+        }
+
+        let leases = SessionLeases::default();
+        let session = SessionId::new();
+        let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = |fail, attempts: Arc<std::sync::Mutex<Vec<Vec<String>>>>| {
+            move |writes: Vec<OutOfTurn>| {
+                attempts.lock().unwrap().push(labels(&writes));
+                std::future::ready(if fail {
+                    Err(anyhow::anyhow!("commit unavailable"))
+                } else {
+                    Ok(())
+                })
+            }
+        };
+
+        assert!(
+            leases
+                .dispatch(&session, fired(&["once"]), capture(true, attempts.clone()))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            leases.queued_hook_ids(&session).await,
+            BTreeSet::from(["once".to_owned()]),
+            "a failed commit must still suppress the once hook"
+        );
+        leases
+            .dispatch(
+                &session,
+                fired(&["newer"]),
+                capture(false, attempts.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            *attempts.lock().unwrap(),
+            [
+                vec!["hook:once".to_owned()],
+                vec!["hook:once".to_owned(), "hook:newer".to_owned()],
+            ],
+            "the failed hook write must precede the newer write"
+        );
+        assert!(leases.queued_hook_ids(&session).await.is_empty());
+
+        leases.acquire(&session).await;
+        leases
+            .dispatch(&session, fired(&["release-once"]), |_| async { Ok(()) })
+            .await
+            .unwrap();
+        assert!(
+            leases
+                .release(&session, capture(true, attempts.clone()))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            leases.queued_hook_ids(&session).await,
+            BTreeSet::from(["release-once".to_owned()]),
+            "a failed release must retain hook ids while no lease is held"
+        );
+        leases.acquire(&session).await;
+        leases
+            .release(&session, capture(false, attempts.clone()))
+            .await
+            .unwrap();
+        assert_eq!(
+            *attempts.lock().unwrap(),
+            [
+                vec!["hook:once".to_owned()],
+                vec!["hook:once".to_owned(), "hook:newer".to_owned()],
+                vec!["hook:release-once".to_owned()],
+                vec!["hook:release-once".to_owned()],
+            ],
+            "a failed release must retry the complete hook write"
+        );
     }
 
     #[tokio::test]

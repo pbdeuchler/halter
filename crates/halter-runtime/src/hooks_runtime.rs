@@ -89,7 +89,7 @@ pub struct HookInvocationContext<'a> {
     pub cancel: &'a CancellationToken,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 /// Completed hook dispatch, including preview and final run summaries.
 pub struct ExecutedHookDispatch {
     pub preview_runs: Vec<HookRunSummary>,
