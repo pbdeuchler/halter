@@ -3466,6 +3466,15 @@ pub(crate) struct MaterializedAssistantMessage {
     pub(crate) response_id: Option<String>,
 }
 
+#[derive(Debug)]
+enum ProviderStreamCompletion {
+    Receiving,
+    Completed {
+        stop_reason: StopReason,
+        response_id: Option<String>,
+    },
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("provider request cancelled")]
 struct InterruptedAssistant {
@@ -3488,9 +3497,6 @@ async fn materialize_assistant_message_with_cancel(
     debug!(provider = %model.provider, model = %model.model, "materializing provider stream");
     let mut message_id = MessageId::new();
     let mut usage = Usage::default();
-    // `None` until the provider sends `MessageEnd`: a stream that stops
-    // without one was cut off, whatever it carried.
-    let mut stop_reason: Option<StopReason> = None;
     let mut parts = Vec::new();
     let mut text_buffer = String::new();
     let mut delta_events = Vec::new();
@@ -3499,7 +3505,7 @@ async fn materialize_assistant_message_with_cancel(
     let mut thinking_block: Option<PendingThinkingBlock> = None;
     let mut tool_call_blocks: std::collections::BTreeMap<BlockId, PendingToolCallBlock> =
         std::collections::BTreeMap::new();
-    let mut captured_response_id: Option<String> = None;
+    let mut completion = ProviderStreamCompletion::Receiving;
     let mut interrupted = false;
 
     loop {
@@ -3608,10 +3614,11 @@ async fn materialize_assistant_message_with_cancel(
                 response_id: resp_id,
                 ..
             }) => {
-                stop_reason = Some(ended_reason);
-                if resp_id.is_some() {
-                    captured_response_id = resp_id;
-                }
+                completion = ProviderStreamCompletion::Completed {
+                    stop_reason: ended_reason,
+                    response_id: resp_id,
+                };
+                break;
             }
             Ok(StreamEvent::ProviderWarning { message }) => {
                 warn!(provider = %model.provider, message = %message, "provider emitted warning");
@@ -3635,6 +3642,16 @@ async fn materialize_assistant_message_with_cancel(
         }
     }
 
+    let (stop_reason, captured_response_id) = match completion {
+        ProviderStreamCompletion::Completed {
+            stop_reason,
+            response_id,
+        } => (stop_reason, response_id),
+        ProviderStreamCompletion::Receiving if interrupted => (StopReason::Interrupted, None),
+        ProviderStreamCompletion::Receiving => {
+            anyhow::bail!("failed to materialize provider message: stream ended before MessageEnd")
+        }
+    };
     flush_text_buffer(&mut parts, &mut text_buffer);
     if interrupted {
         // Unfinished reasoning may lack a provider replay signature, and
@@ -3642,23 +3659,21 @@ async fn materialize_assistant_message_with_cancel(
         // text that was actually received; it needs no synthetic tool results.
         parts.retain(|part| matches!(part, AssistantPart::Text { .. }));
         tool_call_blocks.clear();
-        stop_reason = Some(StopReason::Interrupted);
-        captured_response_id = None;
     }
     // A refused message is incomplete output: none of its tool calls may run,
     // finished or not. Text and thinking stay for the record only; the turn
     // loop keeps the message out of the transcript.
-    if matches!(stop_reason, Some(StopReason::Refusal(_))) {
+    if matches!(stop_reason, StopReason::Refusal(_)) {
         parts.retain(|part| !matches!(part, AssistantPart::ToolCall(_)));
     }
     // A block still open when the stream ends is complete only if the
     // provider said the response finished (`EndTurn`/`ToolUse`): a codec can
     // close the response before every output item. After any other end
-    // (`MaxTokens`, `Error`, `Refusal`, or no `MessageEnd` at all) its
+    // (`MaxTokens`, `Error`, or `Refusal`) its
     // arguments are a truncated prefix and running them would execute a
     // command the model never finished, so it is dropped. Auto-closed
     // arguments that fail to parse are answered with a tool error.
-    let complete = matches!(stop_reason, Some(StopReason::EndTurn | StopReason::ToolUse));
+    let complete = matches!(stop_reason, StopReason::EndTurn | StopReason::ToolUse);
     for (block_id, pending) in std::mem::take(&mut tool_call_blocks) {
         warn!(
             provider = %model.provider,
@@ -3678,7 +3693,6 @@ async fn materialize_assistant_message_with_cancel(
             }));
         }
     }
-    let stop_reason = stop_reason.unwrap_or(StopReason::EndTurn);
     debug!(
         provider = %model.provider,
         model = %model.model,
@@ -6233,6 +6247,85 @@ mod tests {
         );
     }
 
+    fn terminal_event(stop_reason: StopReason) -> Result<StreamEvent, ProviderError> {
+        Ok(StreamEvent::MessageEnd {
+            id: MessageId::new(),
+            stop_reason,
+            response_id: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn materialize_requires_message_end() {
+        let model = resolved_test_model("default", "fake", "halter/fake");
+        let cases = [
+            ("empty stream", Vec::new()),
+            (
+                "message started",
+                vec![Ok(StreamEvent::MessageStart {
+                    id: MessageId::new(),
+                })],
+            ),
+            (
+                "partial text",
+                vec![Ok(StreamEvent::TextDelta {
+                    id: BlockId::new(),
+                    delta: "partial".to_owned(),
+                })],
+            ),
+        ];
+
+        for (name, events) in cases {
+            let stream: BoxStream<'static, Result<StreamEvent, ProviderError>> =
+                stream::iter(events).boxed();
+            let error = super::materialize_assistant_message(stream, &model)
+                .await
+                .expect_err(name);
+            assert_eq!(
+                error.to_string(),
+                "failed to materialize provider message: stream ended before MessageEnd",
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn materialize_uses_message_end_as_the_terminal_state() {
+        let model = resolved_test_model("default", "fake", "halter/fake");
+        let message_id = MessageId::new();
+        let stream: BoxStream<'static, Result<StreamEvent, ProviderError>> = stream::iter(vec![
+            Ok(StreamEvent::MessageStart {
+                id: message_id.clone(),
+            }),
+            Ok(StreamEvent::TextDelta {
+                id: BlockId::new(),
+                delta: "complete".to_owned(),
+            }),
+            Ok(StreamEvent::MessageEnd {
+                id: message_id,
+                stop_reason: StopReason::MaxTokens,
+                response_id: Some("response-1".to_owned()),
+            }),
+        ])
+        .boxed();
+
+        let materialized = super::materialize_assistant_message(stream, &model)
+            .await
+            .expect("terminal message");
+
+        assert_eq!(
+            materialized.message.stop_reason,
+            Some(StopReason::MaxTokens)
+        );
+        assert_eq!(materialized.response_id.as_deref(), Some("response-1"));
+        assert_eq!(
+            materialized.message.parts,
+            [AssistantPart::Text {
+                text: "complete".to_owned()
+            }]
+        );
+    }
+
     /// Regression: a provider stream that ends without `ToolCallEnd` for an
     /// in-flight tool call must not abort the whole turn. We synthesize a
     /// `ToolCall` part using the accumulated arguments (or `{}` when those
@@ -6440,14 +6533,13 @@ mod tests {
             explanation: None,
         };
         // (case, provider stop reason, ids of the tool calls that survive)
-        let cases: [(&str, Option<StopReason>, &[&str]); 7] = [
-            ("end turn", Some(StopReason::EndTurn), &["done", "open"]),
-            ("tool use", Some(StopReason::ToolUse), &["done", "open"]),
-            ("max tokens", Some(StopReason::MaxTokens), &["done"]),
-            ("error", Some(StopReason::Error), &["done"]),
-            ("paused", Some(StopReason::Interrupted), &["done"]),
-            ("no message end", None, &["done"]),
-            ("refusal", Some(StopReason::Refusal(refusal.clone())), &[]),
+        let cases: [(&str, StopReason, &[&str]); 6] = [
+            ("end turn", StopReason::EndTurn, &["done", "open"]),
+            ("tool use", StopReason::ToolUse, &["done", "open"]),
+            ("max tokens", StopReason::MaxTokens, &["done"]),
+            ("error", StopReason::Error, &["done"]),
+            ("paused", StopReason::Interrupted, &["done"]),
+            ("refusal", StopReason::Refusal(refusal.clone()), &[]),
         ];
         for (case, stop_reason, survivors) in cases {
             let done = BlockId::new();
@@ -6478,12 +6570,10 @@ mod tests {
                     delta: r#"{"command":"rm -rf build"}"#.to_owned(),
                 }),
             ];
-            events.extend(stop_reason.clone().map(|stop_reason| {
-                Ok(StreamEvent::MessageEnd {
-                    id: halter_protocol::MessageId::new(),
-                    stop_reason,
-                    response_id: None,
-                })
+            events.push(Ok(StreamEvent::MessageEnd {
+                id: halter_protocol::MessageId::new(),
+                stop_reason: stop_reason.clone(),
+                response_id: None,
             }));
             let stream: BoxStream<'static, Result<StreamEvent, ProviderError>> =
                 stream::iter(events).boxed();
@@ -6503,7 +6593,7 @@ mod tests {
             assert_eq!(ids, survivors, "{case}");
             assert_eq!(
                 materialized.message.stop_reason,
-                Some(stop_reason.unwrap_or(StopReason::EndTurn)),
+                Some(stop_reason),
                 "{case}"
             );
         }
@@ -6550,11 +6640,12 @@ mod tests {
     #[tokio::test]
     async fn materialize_forwards_provider_metadata_to_consumer_events() {
         let model = resolved_test_model("default", "fake", "halter/fake");
+        let message_id = MessageId::new();
         let block_id = BlockId::new();
         let metadata = r#"{"openai_chatgpt_moderation_metadata":{"prompt":{}}}"#;
         let stream: BoxStream<'static, Result<StreamEvent, ProviderError>> = stream::iter(vec![
             Ok(StreamEvent::MessageStart {
-                id: halter_protocol::MessageId::new(),
+                id: message_id.clone(),
             }),
             Ok(StreamEvent::ProviderMetadata {
                 metadata: metadata.to_owned(),
@@ -6565,6 +6656,11 @@ mod tests {
             Ok(StreamEvent::TextDelta {
                 id: block_id,
                 delta: "hi".to_owned(),
+            }),
+            Ok(StreamEvent::MessageEnd {
+                id: message_id,
+                stop_reason: StopReason::EndTurn,
+                response_id: None,
             }),
         ])
         .boxed();
@@ -6594,13 +6690,16 @@ mod tests {
     #[tokio::test]
     async fn materialize_drops_provider_metadata_beyond_the_event_cap() {
         let model = resolved_test_model("default", "fake", "halter/fake");
-        let events = (0..PROVIDER_STREAM_METADATA_EVENT_CAP + 10).map(|index| {
-            Ok(StreamEvent::ProviderMetadata {
-                metadata: format!(r#"{{"seq":{index}}}"#),
+        let mut events = (0..PROVIDER_STREAM_METADATA_EVENT_CAP + 10)
+            .map(|index| {
+                Ok(StreamEvent::ProviderMetadata {
+                    metadata: format!(r#"{{"seq":{index}}}"#),
+                })
             })
-        });
+            .collect::<Vec<_>>();
+        events.push(terminal_event(StopReason::EndTurn));
         let stream: BoxStream<'static, Result<StreamEvent, ProviderError>> =
-            stream::iter(events.collect::<Vec<_>>()).boxed();
+            stream::iter(events).boxed();
 
         let materialized = super::materialize_assistant_message(stream, &model)
             .await
@@ -6629,14 +6728,18 @@ mod tests {
         let block_id = BlockId::new();
         let deltas: Vec<String> = (0..20_000).map(|index| format!("w{index} ")).collect();
         let expected = deltas.concat();
-        let events = deltas.into_iter().map(|delta| {
-            Ok(StreamEvent::TextDelta {
-                id: block_id.clone(),
-                delta,
+        let mut events = deltas
+            .into_iter()
+            .map(|delta| {
+                Ok(StreamEvent::TextDelta {
+                    id: block_id.clone(),
+                    delta,
+                })
             })
-        });
+            .collect::<Vec<_>>();
+        events.push(terminal_event(StopReason::EndTurn));
         let stream: BoxStream<'static, Result<StreamEvent, ProviderError>> =
-            stream::iter(events.collect::<Vec<_>>()).boxed();
+            stream::iter(events).boxed();
 
         let materialized = super::materialize_assistant_message(stream, &model)
             .await
@@ -6659,19 +6762,24 @@ mod tests {
         let block_id = BlockId::new();
         let deltas: Vec<String> = (0..20_000).map(|index| format!("w{index} ")).collect();
         let expected = deltas.concat();
-        let events = deltas.into_iter().enumerate().flat_map(|(index, delta)| {
-            [
-                Ok(StreamEvent::ProviderMetadata {
-                    metadata: format!(r#"{{"seq":{index}}}"#),
-                }),
-                Ok(StreamEvent::TextDelta {
-                    id: block_id.clone(),
-                    delta,
-                }),
-            ]
-        });
+        let mut events = deltas
+            .into_iter()
+            .enumerate()
+            .flat_map(|(index, delta)| {
+                [
+                    Ok(StreamEvent::ProviderMetadata {
+                        metadata: format!(r#"{{"seq":{index}}}"#),
+                    }),
+                    Ok(StreamEvent::TextDelta {
+                        id: block_id.clone(),
+                        delta,
+                    }),
+                ]
+            })
+            .collect::<Vec<_>>();
+        events.push(terminal_event(StopReason::EndTurn));
         let stream: BoxStream<'static, Result<StreamEvent, ProviderError>> =
-            stream::iter(events.collect::<Vec<_>>()).boxed();
+            stream::iter(events).boxed();
 
         let materialized = super::materialize_assistant_message(stream, &model)
             .await
@@ -11719,6 +11827,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn submit_turn_rejects_provider_eof_before_message_end() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let services = configured_services(Arc::new(UnterminatedProvider), temp.path());
+        let session = new_session(&SessionRuntime::new(services.clone()), temp.path()).await;
+
+        let events = session
+            .submit_turn(Turn::user("do not accept a partial response"))
+            .await
+            .expect("submit turn")
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("collect events");
+
+        assert!(events.iter().any(|event| matches!(
+            &event.payload,
+            SessionEventPayload::TurnFailed { error, .. }
+                if error.contains("stream ended before MessageEnd")
+        )));
+        assert!(!events.iter().any(|event| matches!(
+            event.payload,
+            SessionEventPayload::MessageItem {
+                message: Message::Assistant(_),
+            }
+        )));
+        let stored = services
+            .sessions
+            .load_session(session.session_id())
+            .await
+            .expect("load session")
+            .expect("session exists");
+        assert!(matches!(
+            &stored.state.messages[..],
+            [Message::User(user)] if user.plain_text() == "do not accept a partial response"
+        ));
+    }
+
+    #[tokio::test]
     async fn later_writers_commit_latest_resource_snapshot() {
         for writer in ["turn", "manual compact"] {
             let temp = tempfile::tempdir().expect("tempdir");
@@ -13109,6 +13254,33 @@ mod tests {
             _cancel: CancellationToken,
         ) -> anyhow::Result<BoxStream<'static, Result<StreamEvent, ProviderError>>> {
             Ok(stream::iter(vec![Err(ProviderError::new("provider exploded", false))]).boxed())
+        }
+    }
+
+    #[derive(Debug)]
+    struct UnterminatedProvider;
+
+    #[async_trait]
+    impl Provider for UnterminatedProvider {
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities::default()
+        }
+
+        async fn stream(
+            &self,
+            _request: ProviderRequest,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<BoxStream<'static, Result<StreamEvent, ProviderError>>> {
+            Ok(stream::iter(vec![
+                Ok(StreamEvent::MessageStart {
+                    id: MessageId::new(),
+                }),
+                Ok(StreamEvent::TextDelta {
+                    id: BlockId::new(),
+                    delta: "partial response".to_owned(),
+                }),
+            ])
+            .boxed())
         }
     }
 
