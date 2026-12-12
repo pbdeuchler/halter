@@ -383,16 +383,26 @@ mod tests {
 
     #[test]
     fn default_spill_dir_is_per_user_under_the_temp_dir() {
-        for (user, name) in [
-            (Some("alice"), "halter-alice"),
-            (Some("../a b"), "halter-___a_b"),
-            (None, "halter"),
-        ] {
-            assert_eq!(
-                default_spill_dir(user),
-                std::env::temp_dir().join(name).join("tool-output")
-            );
-        }
+        assert_eq!(
+            default_spill_dir(Some("alice")),
+            std::env::temp_dir()
+                .join("halter-alice")
+                .join("tool-output")
+        );
+        assert_eq!(
+            default_spill_dir(None),
+            std::env::temp_dir().join("halter").join("tool-output")
+        );
+
+        let hostile = default_spill_dir(Some("../a b"));
+        let user_dir = hostile.parent().expect("user directory");
+        assert_eq!(user_dir.parent(), Some(&*std::env::temp_dir()));
+        let name = user_dir
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .expect("user directory");
+        assert!(name.starts_with("halter-___a_b-"));
+        assert_ne!(hostile, default_spill_dir(Some("..?a b")));
     }
 
     const BUDGET: usize = 64;
