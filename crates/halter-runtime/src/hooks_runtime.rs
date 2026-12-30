@@ -498,7 +498,14 @@ async fn execute_hooks_inner(
         preview.started_at = chrono::Utc::now();
         preview_runs.push(preview.clone());
         let result = run_handler(sess, &request, handler, preview, cancel.clone()).await;
-        if result.handler.once && result.output.is_some() {
+        // Only an actual response consumes a once hook. A synthetic denial
+        // after an incomplete authorization leaves the check armed.
+        if result.handler.once
+            && !matches!(
+                result.summary.status,
+                HookRunStatus::Failed | HookRunStatus::Cancelled
+            )
+        {
             fired_hook_ids.push(result.handler.handler_id.clone());
         }
         let should_stop = result.output.as_ref().is_some_and(should_cancel_siblings);
@@ -566,7 +573,7 @@ fn handler_run_result(
         .signed_duration_since(preview.started_at)
         .num_milliseconds()
         .max(0) as u64;
-    let (status, entries, output) = match execution {
+    let (status, entries, mut output) = match execution {
         Ok(HandlerExecution::Completed(output)) => {
             let output = *output;
             let status = if matches!(output.continue_execution, Some(false)) {
@@ -595,6 +602,15 @@ fn handler_run_result(
             None,
         ),
     };
+
+    if output.is_none()
+        && handler.event_name == HookEventName::PreToolUse
+        && handler.block_on_failure
+    {
+        output = Some(
+            halter_hooks::HookResponse::block("Tool authorization did not complete").into_output(),
+        );
+    }
 
     HandlerRunResult {
         handler,
@@ -1924,6 +1940,7 @@ mod tests {
             status_message: None,
             if_condition: None,
             once: false,
+            block_on_failure: false,
             matcher: None,
             config: ConfiguredHandlerConfig::File(halter_hooks::HookHandlerConfig::Command(
                 config.clone(),
@@ -2090,6 +2107,24 @@ mod tests {
 
         tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
         assert!(!marker.exists(), "timed-out hook command kept running");
+    }
+
+    #[test]
+    fn failed_sdk_pre_tool_check_blocks_execution() {
+        let (mut handler, ..) = command_fixture("true");
+        Arc::get_mut(&mut handler).unwrap().block_on_failure = true;
+        Arc::get_mut(&mut handler).unwrap().config =
+            ConfiguredHandlerConfig::Callback(Arc::new(|_| unreachable!()));
+        for result in [
+            Ok(HandlerExecution::Cancelled),
+            Err(anyhow::anyhow!("timed out")),
+        ] {
+            let run = handler_run_result(handler.clone(), preview_summary(&handler), result);
+            assert_eq!(
+                run.output.unwrap().decision,
+                Some(halter_hooks::HookDecision::Block)
+            );
+        }
     }
 
     /// M17/M18: `handler_run_result` covers every execution outcome,

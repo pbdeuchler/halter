@@ -256,6 +256,9 @@ pub struct Hook {
     /// position (plugin, event and registration index), so reordering or inserting
     /// hooks can make a `once` hook run again or never.
     pub once: bool,
+    /// Require a completed response before allowing a matching tool call.
+    /// Only valid for [`HookEventName::PreToolUse`].
+    pub block_on_failure: bool,
     pub kind: HookKind,
 }
 
@@ -276,6 +279,7 @@ impl Hook {
             status_message: None,
             if_condition: None,
             once: false,
+            block_on_failure: false,
             kind: HookKind::Callback(Arc::new(move |input| {
                 let fut = callback(input);
                 Box::pin(async move { fut.await.into_hook_response() })
@@ -303,6 +307,7 @@ impl Hook {
             status_message: None,
             if_condition: None,
             once: false,
+            block_on_failure: false,
             kind: HookKind::Function(Arc::new(move || {
                 let callback = factory();
                 Arc::new(move |input| {
@@ -338,6 +343,15 @@ impl Hook {
     #[must_use]
     pub fn with_if_condition(mut self, if_condition: impl Into<String>) -> Self {
         self.if_condition = Some(if_condition.into());
+        self
+    }
+
+    /// Treat this `PreToolUse` hook as an authorization check. On error,
+    /// timeout or cancellation, block the call and leave a `once` hook armed.
+    /// Ordinary hooks report failures without blocking the tool.
+    #[must_use]
+    pub fn with_block_on_failure(mut self, enabled: bool) -> Self {
+        self.block_on_failure = enabled;
         self
     }
 
@@ -381,9 +395,13 @@ impl RegisteredHooks {
         });
     }
 
-    /// Validate SDK hook matchers before runtime construction.
+    /// Validate SDK approval settings and matchers before runtime construction.
     pub fn validate(&self) -> anyhow::Result<()> {
         for hook in &self.hooks {
+            anyhow::ensure!(
+                !hook.hook.block_on_failure || hook.hook.event == HookEventName::PreToolUse,
+                "block_on_failure requires a PreToolUse hook"
+            );
             if let Some(matcher) = hook
                 .hook
                 .matcher
@@ -420,6 +438,26 @@ mod tests {
 
     use super::*;
     use crate::{ConfiguredHandlerConfig, HookDispatchRequest, Hooks};
+
+    #[test]
+    fn only_pre_tool_hooks_can_require_a_response() {
+        let mut hooks = RegisteredHooks::default();
+        hooks.register(
+            PluginId::from("plugin"),
+            RegisteredHookPriority::AfterPlugins,
+            Hook::callback(HookEventName::PostToolUse, |_| async {
+                HookResponse::passthrough()
+            })
+            .with_block_on_failure(true),
+        );
+        assert!(
+            hooks
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("PreToolUse")
+        );
+    }
 
     #[test]
     fn registered_hooks_validate_rejects_invalid_matcher() {

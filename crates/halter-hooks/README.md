@@ -479,6 +479,16 @@ In practical terms, when building systems on top of this crate:
 
 ## Error handling
 
+For an SDK `PreToolUse` callback or function that authorizes execution,
+use `.with_block_on_failure(true)`. An error, timeout or cancellation
+blocks the matching call. A failed attempt leaves a `once` hook eligible
+for the next call. A completed response, including an explicit denial,
+consumes it. Omit `with_once` when every call needs approval.
+
+Ordinary hooks retain the default `false`. Their failure is reported in
+the hook summary without synthesizing a denial. Other events reject the
+opt-in at registration validation.
+
 Important failure classes include:
 
 - malformed hook payloads

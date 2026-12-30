@@ -24,6 +24,10 @@ the pre-1.0 line: `0.12.0` when cut.
 - `TurnFailed { refusal: Option<Refusal> }`, omitted from JSON when absent,
   so older logs decode unchanged.
 - `FakeProvider::refusing(refusal)` ends every reply as that refusal.
+- SDK `PreToolUse` checks can opt into `Hook::with_block_on_failure(true)`.
+  Incomplete checks deny the call and leave one-time checks armed. Code
+  constructing `Hook` or `ConfiguredHandler` by struct literal needs the
+  new `block_on_failure` field. Use `false` for existing observer behavior.
 
 ### Changed
 
