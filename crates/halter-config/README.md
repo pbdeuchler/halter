@@ -293,6 +293,11 @@ That means if your default model uses OpenAI and your subagent model uses OpenRo
 
 ## Models
 
+An SDK application supplying its own model registry uses
+`HarnessConfig::validate_runtime` and `ContextConfig::resolve` with the
+registry's default input window. The file loaders still require a default
+model and validate the configured providers.
+
 `models` defines logical roles rather than every possible model in the world.
 
 Supported roles:

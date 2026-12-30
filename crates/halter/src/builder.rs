@@ -60,6 +60,7 @@ fn clean_window_notes_root(config: &HarnessConfig) -> anyhow::Result<PathBuf> {
 #[derive(Default)]
 /// Builder for assembling a [`Halter`] runtime from config, resources, tools, and stores.
 pub struct HalterBuilder {
+    model_registry: Option<ModelRegistry>,
     config: HarnessConfig,
     resource_snapshot: Option<ResourceSnapshot>,
     resource_hooks: Option<Arc<Hooks>>,
@@ -182,9 +183,51 @@ impl HalterBuilder {
         self
     }
 
+    /// Supply a complete registry for embedded applications with custom providers.
+    /// The registry replaces all configured model slots and providers. Configure
+    /// retry policies and classifiers on the providers before registration.
+    /// Explicit context settings still apply. The default model supplies the
+    /// input window for deriving any unset thresholds.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use halter::Halter;
+    /// use halter_protocol::{ApiKind, ProviderKind, ResolvedModel, ResourceSnapshot};
+    /// use halter_providers::{FakeProvider, ModelRegistry};
+    ///
+    /// # #[tokio::main]
+    /// # async fn main() -> anyhow::Result<()> {
+    /// let mut registry = ModelRegistry::new();
+    /// registry.register_provider("local".into(), Arc::new(FakeProvider::default()));
+    /// registry.set_default_model(ResolvedModel {
+    ///     role: Default::default(),
+    ///     id: "default".into(),
+    ///     provider: "local".into(),
+    ///     provider_kind: ProviderKind::Fake,
+    ///     api_kind: ApiKind::Fake,
+    ///     model: "local-model".into(),
+    ///     max_input_tokens: Some(128_000),
+    ///     max_output_tokens: Some(8_192),
+    ///     reasoning: None,
+    ///     tokens_per_minute: None,
+    /// });
+    /// let _harness = Halter::builder()
+    ///     .with_resource_snapshot(ResourceSnapshot::empty())
+    ///     .with_model_registry(registry)
+    ///     .build().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_model_registry(mut self, registry: ModelRegistry) -> Self {
+        self.model_registry = Some(registry);
+        self
+    }
+
     /// Validate configuration, register tools/providers/hooks, and build the runtime.
     pub async fn build(self) -> anyhow::Result<Halter> {
         let HalterBuilder {
+            model_registry,
             config,
             resource_snapshot,
             resource_hooks,
@@ -199,9 +242,16 @@ impl HalterBuilder {
             provider_error_classifier,
         } = self;
         debug!("validating halter builder config");
-        config.validate()?;
+        let resolved_context = if let Some(registry) = &model_registry {
+            config.validate_runtime()?;
+            let model = registry.default_model()?;
+            registry.provider(&model.provider)?;
+            config.context.resolve(model.max_input_tokens)?
+        } else {
+            config.validate()?;
+            config.resolved_context()?
+        };
         registered_hooks.validate()?;
-        let resolved_context = config.resolved_context()?;
         let context = ContextSettings {
             compaction_threshold: resolved_context.compaction_threshold,
             max_tokens: resolved_context.max_tokens,
@@ -251,7 +301,10 @@ impl HalterBuilder {
             provider_error_classifier: provider_error_classifier
                 .unwrap_or_else(|| Arc::new(DefaultProviderErrorClassifier)),
         };
-        let models = Arc::new(build_model_registry(&config, &provider_options)?);
+        let models = Arc::new(match model_registry {
+            Some(registry) => registry,
+            None => build_model_registry(&config, &provider_options)?,
+        });
         let session_backend = session_store
             .as_ref()
             .map(|_| "custom".to_owned())
@@ -347,8 +400,8 @@ impl HalterBuilder {
                 .map(|model_id| model_id.0)
                 .collect::<Vec<_>>(),
         );
-        let default_model = config.default_model()?;
-        let subagent_model = config.subagent_model().unwrap_or(default_model);
+        let default_model = services.models.default_model()?;
+        let subagent_model = services.models.subagent_model()?;
         info!(
             default_provider = %default_model.provider,
             default_model = %default_model.model,
@@ -1297,6 +1350,43 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[tokio::test]
+    async fn supplied_registry_replaces_configured_models_and_checks_provider() {
+        let mut registry = ModelRegistry::new();
+        registry.set_default_model(ResolvedModel {
+            role: ModelRole::default(),
+            id: "embedded".into(),
+            provider: "local".into(),
+            provider_kind: halter_protocol::ProviderKind::Fake,
+            api_kind: halter_protocol::ApiKind::Fake,
+            model: "test".into(),
+            max_input_tokens: Some(128_000),
+            max_output_tokens: None,
+            reasoning: None,
+            tokens_per_minute: None,
+        });
+        let builder = |registry| {
+            Halter::builder()
+                .with_resource_snapshot(ResourceSnapshot::empty())
+                .with_model_registry(registry)
+        };
+        let Err(error) = builder(registry.clone()).build().await else {
+            panic!("missing provider should fail at build time");
+        };
+        assert!(error.to_string().contains("local"));
+        registry.register_provider(
+            "local".into(),
+            Arc::new(halter_providers::FakeProvider::default()),
+        );
+        let halter = builder(registry.clone()).build().await.unwrap();
+        let (session, _) = halter.new_session(SessionInit::default()).await.unwrap();
+        session.shutdown(None).await.unwrap();
+
+        let mut config = HarnessConfig::default();
+        config.context.compaction_threshold = Some(0);
+        assert!(builder(registry).with_config(config).build().await.is_err());
+    }
 
     #[tokio::test]
     async fn builder_requires_default_model_configuration() {

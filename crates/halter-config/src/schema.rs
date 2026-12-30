@@ -123,6 +123,25 @@ impl Default for HarnessConfig {
 impl HarnessConfig {
     /// Validate cross-field requirements that serde cannot express.
     pub fn validate(&self) -> anyhow::Result<()> {
+        self.validate_runtime()?;
+        self.providers.validate()?;
+
+        self.models.validate()?;
+
+        // Threshold derivation needs the default model's window. A config
+        // that sets neither is still a valid partial config here; it is
+        // rejected when loaded or built, through `resolved_context`.
+        let default_window = self.default_model()?.max_input_tokens;
+        if self.context.compaction_threshold.is_some() || default_window.is_some() {
+            self.context.resolve(default_window)?;
+        }
+        self.validate_provider_resilience()
+    }
+
+    /// Validate runtime settings for an externally supplied model registry.
+    /// Provider and model slots are unused. Resolve context separately with
+    /// [`ContextConfig::resolve`] and the registry's default model window.
+    pub fn validate_runtime(&self) -> anyhow::Result<()> {
         if self.version != 1 {
             anyhow::bail!(
                 "invalid configuration: unsupported version {}",
@@ -130,11 +149,7 @@ impl HarnessConfig {
             );
         }
 
-        self.providers.validate()?;
         self.sessions.validate()?;
-
-        self.models.validate()?;
-
         if self.policy.max_read_bytes == 0 {
             anyhow::bail!("invalid configuration: max_read_bytes must be greater than zero");
         }
@@ -146,15 +161,11 @@ impl HarnessConfig {
             self.policy.max_tool_timeout_secs,
         )?;
 
-        // Threshold derivation needs the default model's window. A config
-        // that sets neither is still a valid partial config here; it is
-        // rejected when loaded or built, through `resolved_context`.
-        let default_window = self.default_model()?.max_input_tokens;
-        if self.context.compaction_threshold.is_some() || default_window.is_some() {
-            self.context.resolve(default_window)?;
-        }
         self.runtime.validate()?;
-        self.resilience.validate("resilience")?;
+        self.resilience.validate("resilience")
+    }
+
+    fn validate_provider_resilience(&self) -> anyhow::Result<()> {
         // Provider overrides are partial, so cross-field constraints can only
         // be checked on the effective (merged) config each provider will use.
         for provider in [

@@ -953,6 +953,11 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
+For custom providers, supply a complete `halter_providers::ModelRegistry`
+through [`HalterBuilder::with_model_registry`](crates/halter/src/builder.rs).
+The registered default model supplies the context window. Set retry policies
+on the providers before registration.
+
 To use OpenAI OAuth in programmatic config, set `oauth` instead of `api_key`:
 
 ```rust

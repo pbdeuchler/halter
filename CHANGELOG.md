@@ -16,6 +16,8 @@ the pre-1.0 line: `0.12.0` when cut.
 
 ### Added
 
+- `HalterBuilder::with_model_registry` accepts a complete model registry.
+  Context defaults come from the registered default model.
 - `StopReason::Refusal(Refusal)` and `halter_protocol::Refusal { category,
   explanation }`, both optional strings. On the wire the variant is
   `{"refusal":{"category":..,"explanation":..}}`; the unit variants keep
