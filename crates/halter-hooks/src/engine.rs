@@ -74,6 +74,7 @@ impl Hooks {
                                 status_message: hook.status_message.clone(),
                                 if_condition: hook.if_condition.clone(),
                                 once: hook.once,
+                                block_on_failure: false,
                                 matcher,
                                 config: ConfiguredHandlerConfig::File(hook.config.clone()),
                                 priority: HandlerPriority {
@@ -155,6 +156,7 @@ impl Hooks {
                     status_message: registered.hook.status_message.clone(),
                     if_condition: registered.hook.if_condition.clone(),
                     once: registered.hook.once,
+                    block_on_failure: registered.hook.block_on_failure,
                     matcher,
                     config,
                     priority: HandlerPriority {
@@ -295,6 +297,8 @@ pub struct ConfiguredHandler {
     pub status_message: Option<String>,
     pub if_condition: Option<String>,
     pub once: bool,
+    /// Block tool execution if this SDK approval check fails.
+    pub block_on_failure: bool,
     pub matcher: Option<CompiledMatcher>,
     pub config: ConfiguredHandlerConfig,
     pub priority: HandlerPriority,
@@ -488,6 +492,7 @@ mod tests {
             status_message: None,
             if_condition: Some("Shell(git *)".to_owned()),
             once: false,
+            block_on_failure: false,
             matcher: None,
             config: ConfiguredHandlerConfig::File(FileHookHandlerConfig::Prompt(
                 PromptHookConfig {

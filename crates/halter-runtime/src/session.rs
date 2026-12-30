@@ -7885,6 +7885,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn timed_out_once_approval_blocks_both_tool_calls() {
+        let temp = tempfile::tempdir().unwrap();
+        let provider = SkillLoopProvider {
+            requests: Default::default(),
+        };
+        let mut services = configured_services(Arc::new(provider), temp.path());
+        let mut registered = RegisteredHooks::default();
+        registered.register(
+            PluginId::from("policy"),
+            RegisteredHookPriority::AfterPlugins,
+            Hook::function(HookEventName::PreToolUse, || {
+                |_| std::future::pending::<HookResponse>()
+            })
+            .with_block_on_failure(true)
+            .with_once(true)
+            .with_timeout(std::time::Duration::from_millis(5)),
+        );
+        Arc::get_mut(&mut services).unwrap().registered_hooks = Arc::new(registered);
+        let runtime = SessionRuntime::new(services);
+        let session = new_session(&runtime, temp.path()).await;
+        let events = session
+            .submit_turn(Turn::user("load skills"))
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let denials = events.iter().filter(|event| matches!(
+            &event.payload, SessionEventPayload::ToolExecutionCompleted { outcome }
+            if outcome.result.as_ref().is_err_and(|e| e.message == "Tool authorization did not complete")
+        )).count();
+        assert_eq!(denials, 2);
+    }
+
+    #[tokio::test]
+    async fn sdk_observer_failures_only_block_opted_in_tools() {
+        for block in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut services = configured_services(Arc::new(ToolLoopProvider), temp.path());
+            register_builtin_tools(&services.tools, &[]);
+            let mut registered = RegisteredHooks::default();
+            registered.register(
+                PluginId::from("policy"),
+                RegisteredHookPriority::AfterPlugins,
+                Hook::callback(HookEventName::PreToolUse, |_| async {
+                    Err::<HookResponse, _>(anyhow::anyhow!("unavailable"))
+                })
+                .with_block_on_failure(block),
+            );
+            Arc::get_mut(&mut services).unwrap().registered_hooks = Arc::new(registered);
+            let runtime = SessionRuntime::new(services);
+            let session = new_session(&runtime, temp.path()).await;
+            let events = session
+                .submit_turn(Turn::user("write a note"))
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert!(
+                events.iter().any(|event| matches!(&event.payload,
+                SessionEventPayload::HookCompleted { run } if run.status == HookRunStatus::Failed))
+            );
+            assert_eq!(temp.path().join("note.txt").exists(), !block);
+        }
+    }
+
+    #[tokio::test]
     async fn sdk_callback_hook_can_block_tool_execution() {
         let temp = tempfile::tempdir().expect("tempdir");
         let mut services = configured_services(Arc::new(ToolLoopProvider), temp.path());

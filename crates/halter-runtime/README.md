@@ -744,6 +744,11 @@ A child turn that fails (a provider error, for example) ends the child
 
 ## Hooks integration
 
+An SDK `PreToolUse` hook registered with `with_block_on_failure(true)`
+blocks tool execution if its handler returns an error, times out or is
+cancelled. The run summary retains the failure or cancellation for
+diagnostics. Only a completed response consumes a one-time hook.
+
 This runtime is where hooks become operational.
 
 It is responsible for invoking hook dispatch around meaningful lifecycle boundaries like:

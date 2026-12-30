@@ -1056,6 +1056,10 @@ Hooks can:
 - suppress output visibility
 - stop execution
 
+For interactive approvals, set `.with_block_on_failure(true)` on the SDK
+`PreToolUse` hook. A failed, timed-out or cancelled check then blocks the
+tool. Leave the default for hooks that only observe tool calls.
+
 #### Example
 
 ```rust
