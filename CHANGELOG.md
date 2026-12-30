@@ -52,6 +52,10 @@ the pre-1.0 line: `0.12.0` when cut.
 
 ### Fixed
 
+- An expired `previous_response_id` no longer blocks later turns in a
+  Responses session. Halter clears the saved ID and retries the request
+  once with local history. The retry reuses completed tool results
+  without running those tools again.
 - A tool call left open by a stream that did not finish normally is now
   dropped instead of auto-closed and executed. Only a `MessageEnd` of
   `EndTurn` or `ToolUse` auto-closes an open call; `MaxTokens`, `Error`,
