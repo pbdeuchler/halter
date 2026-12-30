@@ -1483,6 +1483,9 @@ pub enum ProviderErrorKind {
     /// unknown models, context-window errors, or policy refusals.
     #[default]
     Fatal,
+    /// The provider rejected a cached response ID before generation. Only a
+    /// new request with the local transcript can recover this failure.
+    PreviousResponseNotFound,
     /// Runtime or user cancellation.
     Cancelled,
 }

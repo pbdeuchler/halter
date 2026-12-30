@@ -13,11 +13,11 @@ use halter_hooks::{Hooks, RegisteredHooks};
 use halter_protocol::{
     AgentId, AssembledPrompt, AssistantMessage, AssistantPart, BlockId, ContextPlan, Delivery,
     HookSessionStartSource, HookWarning, Message, MessageId, ModelId, ObservedState, PendingEvent,
-    PendingToolCall, PromptSegment, ProviderCompactionRejected, ProviderError, ProviderRequest,
-    Refusal, ReplayMeta, ResolvedModel, ResourceSnapshot, SessionBlueprint, SessionEvent,
-    SessionEventPayload, SessionId, SessionState, StopReason, StreamEvent, SubagentEventForwarding,
-    SubagentRecord, SubagentState, SubagentStatus, SystemMessage, ToolCall, ToolError,
-    ToolExecutionOutcome, ToolResult, ToolResultMessage, Turn, TurnId, Usage,
+    PendingToolCall, PromptSegment, ProviderCompactionRejected, ProviderError, ProviderErrorKind,
+    ProviderRequest, Refusal, ReplayMeta, ResolvedModel, ResourceSnapshot, SessionBlueprint,
+    SessionEvent, SessionEventPayload, SessionId, SessionState, StopReason, StreamEvent,
+    SubagentEventForwarding, SubagentRecord, SubagentState, SubagentStatus, SystemMessage,
+    ToolCall, ToolError, ToolExecutionOutcome, ToolResult, ToolResultMessage, Turn, TurnId, Usage,
 };
 use halter_providers::{ModelRegistry, Provider};
 
@@ -1791,6 +1791,20 @@ impl SessionExecutor {
                     provider.as_ref(),
                     request,
                     turn_cancel.child_token(),
+                    async || {
+                        // Retire the ID before sending anything else, even if the
+                        // next request fails or the adapter stops during replay.
+                        self.invalidate_response_chain(&mut state, &mut events);
+                        self.flush_turn_progress(
+                            &stored.blueprint,
+                            snapshot.clone(),
+                            &mut expected_head,
+                            &mut state,
+                            &mut events,
+                            live,
+                        )
+                        .await
+                    },
                 )
                 .await;
             let (materialized, interrupted) = match materialized {
@@ -2530,6 +2544,21 @@ impl SessionExecutor {
         Ok((plan, prompt))
     }
 
+    pub(crate) fn invalidate_response_chain(
+        &self,
+        state: &mut SessionState,
+        events: &mut Vec<PendingEvent>,
+    ) {
+        state.last_response_id = None;
+        state.messages_seen_by_provider = 0;
+        self.push_event(
+            events,
+            SessionEventPayload::Warning {
+                message: "Previous response unavailable. Retrying with local history.".to_owned(),
+            },
+        );
+    }
+
     /// Stream one provider request and materialize the reply, with duplicate
     /// tool calls removed. Appends nothing.
     pub(crate) async fn run_provider_request(
@@ -2538,15 +2567,39 @@ impl SessionExecutor {
         provider: &dyn Provider,
         request: ProviderRequest,
         cancel: CancellationToken,
+        on_missing_response: impl AsyncFnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<MaterializedAssistantMessage> {
         let turn_id = request.turn_id.clone();
-        let provider_stream = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(ProviderError::cancelled().into()),
-            result = provider.stream(request, cancel.child_token()) => result?,
+        let infer = async |request| -> anyhow::Result<MaterializedAssistantMessage> {
+            let provider_stream = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(ProviderError::cancelled().into()),
+                result = provider.stream(request, cancel.child_token()) => result?,
+            };
+            materialize_assistant_message_with_cancel(provider_stream, model, &cancel).await
         };
-        let mut materialized =
-            materialize_assistant_message_with_cancel(provider_stream, model, &cancel).await?;
+        // Replay only this inference. The full request already includes completed
+        // tool calls and their results, so no hooks or tools need to run again.
+        let mut materialized = if request.previous_response_id.is_some() {
+            match infer(request.clone()).await {
+                Err(error)
+                    if error
+                        .downcast_ref::<ProviderError>()
+                        .is_some_and(|e| e.kind == ProviderErrorKind::PreviousResponseNotFound) =>
+                {
+                    on_missing_response().await?;
+                    infer(ProviderRequest {
+                        previous_response_id: None,
+                        new_messages_start: 0,
+                        ..request
+                    })
+                    .await?
+                }
+                result => result?,
+            }
+        } else {
+            infer(request).await?
+        };
         debug!(
             session_id = %self.session_id,
             turn_id = %turn_id,
@@ -12178,6 +12231,100 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event.payload, SessionEventPayload::TurnCompleted { .. }))
         );
+    }
+
+    #[tokio::test]
+    async fn missing_response_replays_once_and_clears_the_checkpoint_on_failure() {
+        #[derive(Default)]
+        struct ExpiringProvider(Mutex<Vec<ProviderRequest>>);
+
+        #[async_trait]
+        impl Provider for ExpiringProvider {
+            fn capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities::default()
+            }
+
+            async fn stream(
+                &self,
+                request: ProviderRequest,
+                _cancel: CancellationToken,
+            ) -> anyhow::Result<BoxStream<'static, Result<StreamEvent, ProviderError>>>
+            {
+                let mut requests = self.0.lock().unwrap();
+                requests.push(request);
+                match requests.len() {
+                    1 => Ok(text_stream(vec!["seed"])
+                        .map_ok(|mut event| {
+                            if let StreamEvent::MessageEnd { response_id, .. } = &mut event {
+                                *response_id = Some("expired".to_owned());
+                            }
+                            event
+                        })
+                        .boxed()),
+                    2 | 3 => Ok(stream::iter([Err(ProviderError::with_kind(
+                        "missing response",
+                        ProviderErrorKind::PreviousResponseNotFound,
+                    ))])
+                    .boxed()),
+                    _ => Ok(text_stream(vec!["done"])),
+                }
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ExpiringProvider::default());
+        let services = configured_services(provider.clone(), temp.path());
+        let runtime = SessionRuntime::new(services.clone());
+        let session = new_session(&runtime, temp.path()).await;
+        for (prompt, failed) in [("first", false), ("second", true), ("retry", false)] {
+            let events = session
+                .submit_turn(Turn::user(prompt))
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .any(|e| matches!(e.payload, SessionEventPayload::TurnFailed { .. })),
+                failed
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| matches!(
+                        &e.payload,
+                        SessionEventPayload::Warning { message }
+                            if message.contains("Previous response unavailable")
+                    ))
+                    .count(),
+                usize::from(failed)
+            );
+            if failed {
+                let stored = services
+                    .sessions
+                    .load_session(session.session_id())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(stored.state.last_response_id, None);
+                assert_eq!(stored.state.messages_seen_by_provider, 0);
+            }
+        }
+
+        let requests = provider.0.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        let mut expected = requests[1].clone();
+        assert_eq!(
+            expected.previous_response_id.take().as_deref(),
+            Some("expired")
+        );
+        assert_eq!(expected.new_messages_start, 2);
+        expected.new_messages_start = 0;
+        assert_eq!(requests[2], expected);
+        assert_eq!(requests[3].previous_response_id, None);
+        assert_eq!(requests[3].new_messages_start, 0);
     }
 
     #[tokio::test]

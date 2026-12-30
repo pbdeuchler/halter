@@ -218,7 +218,7 @@ impl ResponsesProvider {
                     TransportError::Fatal { source } | TransportError::Retryable { source, .. } => {
                         api_error_refusal(source)
                     }
-                    TransportError::Cancelled => None,
+                    TransportError::Cancelled | TransportError::PreviousResponseNotFound => None,
                 };
                 return Ok(match refusal {
                     Some(refusal) => {
