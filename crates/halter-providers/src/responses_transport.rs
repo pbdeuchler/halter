@@ -9,7 +9,7 @@ use async_openai::{
 };
 use eventsource_stream::Eventsource;
 use futures::StreamExt;
-use halter_protocol::ProviderError;
+use halter_protocol::{ProviderError, ProviderErrorKind};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::{Client as ReqwestClient, Response, StatusCode};
 use serde_json::Value;
@@ -39,6 +39,8 @@ pub(crate) enum TransportError {
     /// at the provider boundary; never retried.
     #[error("failed to execute provider request: request cancelled")]
     Cancelled,
+    #[error("previous response not found")]
+    PreviousResponseNotFound,
     /// Upstream signaled a transient failure (rate limit, 5xx, network
     /// blip). Caller may retry; `backoff_hint` carries any server-supplied
     /// delay (e.g. `Please try again in 1.25s`).
@@ -94,6 +96,10 @@ impl TransportError {
 pub(crate) fn provider_error_from_transport(error: TransportError) -> ProviderError {
     match error {
         TransportError::Cancelled => ProviderError::cancelled(),
+        TransportError::PreviousResponseNotFound => ProviderError::with_kind(
+            error.to_string(),
+            ProviderErrorKind::PreviousResponseNotFound,
+        ),
         TransportError::Retryable {
             source,
             backoff_hint,
@@ -117,6 +123,25 @@ pub(crate) fn provider_error_from_openai(error: OpenAIError) -> ProviderError {
     };
     ProviderError::with_kind(message, retryability.kind)
         .with_backoff_hint(retryability.backoff_hint)
+}
+
+fn previous_response_not_found(body: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let error = &value["error"];
+    if !error["code"].is_null() {
+        return error["code"] == "previous_response_not_found";
+    }
+    // oMLX returns a null code and a specific message for evicted state.
+    error["type"] == "previous_response_not_found"
+        || error["message"] == "previous_response_not_found"
+        || (error["type"] == "not_found_error"
+            && error["message"]
+                == concat!(
+                    "Response state not found for previous_response_id. ",
+                    "It may have been deleted, evicted, or lost after restart."
+                ))
 }
 
 const RESPONSES_PATH: &str = "/v1/responses";
@@ -385,6 +410,16 @@ impl ResponsesTransport {
                 result = response.bytes() => result,
             }
             .map_err(|error| TransportError::from_reqwest(error, request_meta.provider_label))?;
+            // Only an explicit rejection before streaming can safely trigger a replay.
+            if path == RESPONSES_PATH
+                && status == StatusCode::NOT_FOUND
+                && request
+                    .get("previous_response_id")
+                    .is_some_and(Value::is_string)
+                && previous_response_not_found(&body)
+            {
+                return Err(TransportError::PreviousResponseNotFound);
+            }
             let error = decode_openai_error(status, &body);
             // Push the server-supplied backoff hint into the rate limiter
             // here (single classification source). The classifier extracts
@@ -673,6 +708,36 @@ mod tests {
     use super::*;
     use crate::openai_rate_limit_policy::estimate_openai_request_cost;
     use crate::test_http::read_http_request;
+
+    #[test]
+    fn recognizes_only_missing_response_errors() {
+        assert!(previous_response_not_found(
+            br#"{"error":{"code":"previous_response_not_found"}}"#
+        ));
+        assert!(previous_response_not_found(
+            br#"{"error":{"type":"previous_response_not_found"}}"#
+        ));
+        assert!(previous_response_not_found(
+            br#"{"error":{"message":"previous_response_not_found"}}"#
+        ));
+        let evicted = json!({"error": {
+            "type": "not_found_error",
+            "code": null,
+            "message": concat!("Response state not found for previous_response_id. ",
+                              "It may have been deleted, evicted, or lost after restart."),
+        }});
+        assert!(previous_response_not_found(evicted.to_string().as_bytes()));
+        assert!(!previous_response_not_found(
+            br#"{"error":{"code":"model_not_found","message":"previous_response_not_found"}}"#
+        ));
+        assert!(!previous_response_not_found(
+            br#"{"error":{"type":"not_found_error","message":"Not found"}}"#
+        ));
+        assert!(!previous_response_not_found(b"Not Found"));
+        assert!(
+            !provider_error_from_transport(TransportError::PreviousResponseNotFound).retryable()
+        );
+    }
 
     #[test]
     fn provider_url_resolves_public_api_paths_against_base_url() {

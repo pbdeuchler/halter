@@ -343,6 +343,12 @@ impl<'a> CompactionContext<'a> {
                 self.provider.as_ref(),
                 request,
                 self.cancel.child_token(),
+                async || {
+                    // Compaction commits its exchange as a unit, including on failure.
+                    self.session
+                        .invalidate_response_chain(self.state, self.events);
+                    Ok(())
+                },
             )
             .await?;
         self.state

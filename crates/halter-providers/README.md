@@ -634,6 +634,20 @@ If a provider doesn't support compaction and the runtime asks anyway, you will s
 
 That is expected, not necessarily a bug.
 
+### Missing previous responses
+
+A chained Responses request sends a `previous_response_id` and only the new
+input. If the server returns HTTP 404 before streaming and explicitly reports
+that the previous response is missing, the provider returns
+`ProviderErrorKind::PreviousResponseNotFound`. Other 404s do not trigger
+recovery.
+
+The session runtime clears the saved ID and retries the current request
+once with the local conversation history. Completed tool calls and their
+results go back to the model without executing the tools again. If the retry
+fails, reopening the session still uses local history. Chaining resumes when
+the server returns a new response ID.
+
 ---
 
 ## Operational guidance for CLI users
