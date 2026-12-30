@@ -36,6 +36,14 @@ async fn main() -> anyhow::Result<()> {
 
 ## Features
 
+For an embedded backend, pass a complete `halter_providers::ModelRegistry`
+to [`HalterBuilder::with_model_registry`](src/builder.rs). Its rustdoc
+example uses the built-in fake provider. Supply the default model,
+its provider and a resource snapshot. The builder derives context limits
+from that model unless you set them explicitly. Configure retries on the
+provider itself. The builder skips provider construction and credential
+lookup for injected registries.
+
 The `halter` crate keeps optional capabilities out of the default build. No feature is enabled by default. Enable the feature at compile time, then make sure the corresponding tool or session backend is enabled by config and policy.
 
 | Feature          | What it enables                                                                                                                          | Dependencies                                                                                                      | Runtime notes                                                                                                                                                                     |
