@@ -432,6 +432,15 @@ constructors use `ResponsesOptions::default()`.
 Config-driven use goes through the same keys in `[providers.openai]` and
 `[providers.openrouter]`.
 
+For an OpenAI-compatible Responses server, pass a JSON object to
+`OpenAiProvider::with_extra_body` after construction. For example,
+`.with_extra_body([("thinking_budget".into(), 2048.into())].into())?`
+adds a vendor-specific token budget to streamed requests. Each call
+replaces the previous extension map. Halter rejects overrides of the
+model, input, tools, streaming, output limit, reasoning and conversation
+state. An explicit temperature conflicts with the same field in the map. Dedicated
+compaction requests use their own schema and receive no extra fields.
+
 ### Reasoning replay
 
 The Responses stream decoder stores each `reasoning` output item, serialized

@@ -74,6 +74,20 @@ impl OpenAiProvider {
         Self::new_with_headers(api_key, base_url, &[], None)
     }
 
+    /// Attach provider-specific top-level JSON fields to streamed Responses
+    /// requests, including retries and tool follow-ups. Calling this again
+    /// replaces the previous fields. Dedicated compaction is unaffected.
+    ///
+    /// Returns an error for fields owned by Halter, including optional fields
+    /// such as `tools`, `reasoning` and `previous_response_id`.
+    pub fn with_extra_body(
+        mut self,
+        fields: serde_json::Map<String, serde_json::Value>,
+    ) -> anyhow::Result<Self> {
+        self.inner.inner_mut().set_extra_body(fields)?;
+        Ok(self)
+    }
+
     /// Construct an OpenAI provider from an API key with user-configured HTTP header
     /// overrides. Overrides replace any default or hardcoded header
     /// (`Authorization`, `Content-Type`) case-insensitively. When
@@ -445,6 +459,65 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, StreamEvent::MessageEnd { .. }))
         );
+    }
+
+    #[tokio::test]
+    async fn responses_extensions_preserve_chained_request_fields() {
+        let captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let base_url = spawn_header_capture_server(captured.clone()).await;
+        let original = OpenAiProvider::new("test-key", base_url).expect("provider");
+        let fields =
+            json!({"thinking_budget": 512, "template": {"flag": true}, "temperature": 0.2});
+        let provider = original
+            .with_extra_body(fields.as_object().expect("JSON object").clone())
+            .expect("extensions");
+        let mut request = sample_request(ApiKind::OpenAiResponses);
+        request.previous_response_id = Some("resp_previous".to_owned());
+        let mut stream = provider
+            .stream(request, CancellationToken::new())
+            .await
+            .expect("stream");
+        while let Some(event) = stream.next().await {
+            event.expect("event");
+        }
+        let captured = captured.lock().await;
+        let start = find_headers_end(&captured).expect("headers") + 4;
+        let body: serde_json::Value =
+            serde_json::from_slice(&captured[start..]).expect("JSON request");
+        assert_eq!(body["thinking_budget"], 512);
+        assert_eq!(body["template"], fields["template"]);
+        assert_eq!(body["temperature"], 0.2);
+        assert_eq!(body["previous_response_id"], "resp_previous");
+        assert_eq!(body["max_output_tokens"], 8192);
+        assert_eq!(body["model"], "gpt-5");
+        assert_eq!(body["stream"], true);
+        assert!(!format!("{provider:?}").contains("thinking_budget"));
+    }
+
+    #[test]
+    fn responses_extensions_reject_owned_fields_before_sending() {
+        let provider =
+            OpenAiProvider::new_with_headers("key", "https://example.com", &[], Some(0.5))
+                .expect("provider");
+        for name in [
+            "model",
+            "tools",
+            "input",
+            "instructions",
+            "stream",
+            "store",
+            "reasoning",
+            "previous_response_id",
+            "max_output_tokens",
+            "temperature",
+        ] {
+            let fields = [(name.to_owned(), json!(null))].into_iter().collect();
+            let err = provider
+                .clone()
+                .with_extra_body(fields)
+                .expect_err("reserved field");
+            assert!(err.to_string().contains(name));
+        }
     }
 
     #[tokio::test]

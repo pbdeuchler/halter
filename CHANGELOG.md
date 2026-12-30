@@ -23,6 +23,8 @@ the pre-1.0 line: `0.12.0` when cut.
   `std::error::Error`.
 - `TurnFailed { refusal: Option<Refusal> }`, omitted from JSON when absent,
   so older logs decode unchanged.
+- `OpenAiProvider::with_extra_body` accepts provider-specific JSON fields
+  on streamed Responses requests and rejects overrides of Halter-owned fields.
 - `FakeProvider::refusing(refusal)` ends every reply as that refusal.
 
 ### Changed

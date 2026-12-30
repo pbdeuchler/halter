@@ -9,6 +9,7 @@ use halter_protocol::{
     ProviderCompactionResponse, ProviderCompactionStrategy, ProviderError, ProviderErrorKind,
     ProviderRequest, StreamEvent,
 };
+use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info};
 
@@ -101,6 +102,7 @@ pub(crate) struct ResponsesProvider {
     /// rebuild the compaction fields on every call.
     capabilities: ProviderCapabilities,
     transport: ResponsesTransport,
+    extra_body: Map<String, Value>,
     temperature: Option<f32>,
 }
 
@@ -139,10 +141,48 @@ impl ResponsesProvider {
                 endpoint_mode,
                 timeouts,
             )?,
+            extra_body: Map::new(),
             capabilities: effective_capabilities(&config),
             config,
             temperature,
         })
+    }
+
+    pub(crate) fn set_extra_body(&mut self, fields: Map<String, Value>) -> anyhow::Result<()> {
+        // Protect the request contract even when a particular turn omits
+        // a field (e.g. no tools or no previous response on the first turn).
+        for name in [
+            "model",
+            "input",
+            "instructions",
+            "messages",
+            "stream",
+            "background",
+            "tools",
+            "tool_choice",
+            "n",
+            "max_tokens",
+            "max_completion_tokens",
+            "max_output_tokens",
+            "reasoning",
+            "include",
+            "store",
+            "previous_response_id",
+            "conversation",
+            "prompt_cache_key",
+            "provider",
+        ] {
+            anyhow::ensure!(
+                !fields.contains_key(name),
+                "reserved Responses field: {name}"
+            );
+        }
+        anyhow::ensure!(
+            self.temperature.is_none() || !fields.contains_key("temperature"),
+            "reserved Responses field: temperature"
+        );
+        self.extra_body = fields;
+        Ok(())
     }
 
     async fn stream_inner(
@@ -167,7 +207,7 @@ impl ResponsesProvider {
             "starting responses request"
         );
 
-        let request_body = match openai_codec::encode_responses_request(
+        let mut request_body = match openai_codec::encode_responses_request(
             &request,
             ResponsesRequestOptions {
                 stream: true,
@@ -188,6 +228,21 @@ impl ResponsesProvider {
             Ok(request_body) => request_body,
             Err(error) => return Ok(fatal_setup_stream(error)),
         };
+        if !self.extra_body.is_empty() {
+            let Some(body) = request_body.as_object_mut() else {
+                return Ok(fatal_setup_stream(anyhow::anyhow!(
+                    "expected a Responses object"
+                )));
+            };
+            for (name, value) in &self.extra_body {
+                if body.contains_key(name) {
+                    return Ok(fatal_setup_stream(anyhow::anyhow!(
+                        "reserved Responses field: {name}"
+                    )));
+                }
+                body.insert(name.clone(), value.clone());
+            }
+        }
         let request_bytes = request_body.to_string().len();
         debug!(
             provider = self.config.label,
