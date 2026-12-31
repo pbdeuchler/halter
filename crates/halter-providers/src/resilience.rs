@@ -182,6 +182,14 @@ impl<P> fmt::Debug for ResilientProvider<P> {
 }
 
 impl<P> ResilientProvider<P> {
+    /// Configure one provider without changing any previously cloned instances.
+    pub(crate) fn inner_mut(&mut self) -> &mut P
+    where
+        P: Clone,
+    {
+        Arc::make_mut(&mut self.inner)
+    }
+
     pub fn new(label: &'static str, inner: P, policy: ResiliencePolicy) -> Self {
         Self::new_with_classifier(
             label,

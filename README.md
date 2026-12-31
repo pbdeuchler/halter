@@ -441,6 +441,13 @@ request prefix stays byte-stable for prompt caching. On OpenAI with
 requests likewise replay thinking blocks only to the provider that produced
 them.
 
+SDK callers using OpenAI-compatible Responses servers can pass provider-specific
+JSON fields, such as `thinking_budget`, through `OpenAiProvider::with_extra_body`.
+Halter rejects overrides of its managed request fields, including context
+management and truncation. See the
+[provider request options](crates/halter-providers/README.md#responses-request-options)
+for an example. This is an SDK option; it is not exposed through TOML config.
+
 Provider request resilience is configured globally under `[resilience]` and can
 be partially overridden per provider. The same retry policy applies uniformly to
 Anthropic, OpenAI, and OpenRouter, and covers both streaming turns and
