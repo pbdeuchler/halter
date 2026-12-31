@@ -433,13 +433,23 @@ Config-driven use goes through the same keys in `[providers.openai]` and
 `[providers.openrouter]`.
 
 For an OpenAI-compatible Responses server, pass a JSON object to
-`OpenAiProvider::with_extra_body` after construction. For example,
-`.with_extra_body([("thinking_budget".into(), 2048.into())].into())?`
-adds a vendor-specific token budget to streamed requests. Each call
+`OpenAiProvider::with_extra_body` after construction:
+
+```rust
+let provider = OpenAiProvider::new(api_key, base_url)?
+    .with_extra_body(
+        [("thinking_budget".into(), 2048.into())]
+            .into_iter()
+            .collect(),
+    )?;
+```
+
+This adds a vendor-specific token budget to streamed requests. Each call
 replaces the previous extension map. Halter rejects overrides of the
 model, input, tools, streaming, output limit, reasoning and conversation
-state. An explicit temperature conflicts with the same field in the map. Dedicated
-compaction requests use their own schema and receive no extra fields.
+state, including `context_management` and `truncation`. An explicit temperature
+conflicts with the same field in the map. Dedicated compaction requests use
+their own schema and receive no extra fields.
 
 ### Reasoning replay
 
