@@ -509,6 +509,8 @@ mod tests {
             "reasoning",
             "previous_response_id",
             "max_output_tokens",
+            "context_management",
+            "truncation",
             "temperature",
         ] {
             let fields = [(name.to_owned(), json!(null))].into_iter().collect();

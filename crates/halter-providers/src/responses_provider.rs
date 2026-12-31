@@ -169,6 +169,8 @@ impl ResponsesProvider {
             "store",
             "previous_response_id",
             "conversation",
+            "context_management",
+            "truncation",
             "prompt_cache_key",
             "provider",
         ] {
